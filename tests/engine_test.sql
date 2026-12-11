@@ -169,9 +169,31 @@ select pg_temp.check((select public.get_entity('Lantern','line') ->> 'line') lik
 select pg_temp.check((select jsonb_array_length(public.get_entity('Lantern','full') -> 'claims') = 2), 'full depth returns current project facts');
 select pg_temp.check((select (public.get_entity('nobody','brief') ->> 'found')::boolean = false), 'unknown entity is not found');
 
+-- ===== 8b. review fixes: sensitivity propagation + future-dated corrections ==
+select public.propose('{"body":"Doctor said my iron is low. Bataa is my cousin.","confidence":"confirmed"}',
+  '[{"entity":"me","predicate":"health_note","value":"low iron","text":"My iron is low.","quote":"Doctor said my iron is low."},
+    {"entity":"me","predicate":"relationship","value":{"name":"Bataa","kind":"person"},"text":"Bataa is my cousin.","quote":"Bataa is my cousin."}]');
+select pg_temp.check((select sensitivity = 'health' from sources where body like 'Doctor said%'),
+  'source is raised to its most sensitive claim');
+select pg_temp.check((select sensitivity = 'private' from entities where name = 'Bataa'),
+  'entity first introduced by a private claim is private');
+
+select public.propose(format('{"body":"Lantern goes on pause from %s.","confidence":"confirmed","sensitivity":"normal"}', current_date + 10)::jsonb,
+  jsonb_build_array(jsonb_build_object('op','supersede',
+    'target_id',(select id from claims where predicate = 'status' and status = 'active'),
+    'predicate','status','value','paused','text','Lantern is paused.','quote','Lantern goes on pause',
+    'valid_from', (current_date + 10)::text)));
+select pg_temp.check((select public.get_entity('Lantern','line') ->> 'line') like 'Lantern: project, active%',
+  'a future-dated correction keeps the old value current until it starts');
+select pg_temp.check((select count(*) = 1 from public.claims_as_of((select id from entities where name='Lantern'), current_date + 11)
+                       where predicate = 'status' and value_enum = 'paused'),
+  'and the new value is current once it starts');
+
 -- ===== 9. agents see only normal claims in search ===========================
 select pg_temp.as_user('11111111-1111-1111-1111-111111111111', 'claude-ai-client');
 select pg_temp.check((select count(*) = 0 from public.search_claims('Ulaanbaatar')), 'agent search hides private address');
+select pg_temp.check((select (public.get_entity('Bataa','line') ->> 'found')::boolean = false), 'agent cannot see the private entity');
+select pg_temp.check((select count(*) = 0 from sources where body like 'Doctor said%'), 'agent cannot read the raised source');
 select pg_temp.as_user('11111111-1111-1111-1111-111111111111');
 select pg_temp.check((select count(*) >= 1 from public.search_claims('Ulaanbaatar')), 'user search shows private address');
 

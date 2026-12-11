@@ -29,10 +29,11 @@ language sql immutable as $$
   select public.word_tokens(claim_text) && public.word_tokens(quote)
 $$;
 
--- Read-side currency: active AND inside its validity window today.
+-- Read-side currency: an accepted version whose validity window covers today.
+-- A version superseded by a FUTURE-dated correction stays current until that correction starts.
 create or replace function public.is_current(c public.claims) returns boolean
 language sql stable as $$
-  select c.status = 'active'
+  select c.status in ('active','superseded','retracted') and c.op <> 'retract' and c.decided_at is not null
      and (c.valid_from is null or c.valid_from <= current_date)
      and (c.valid_to   is null or c.valid_to   >  current_date)
 $$;
@@ -53,7 +54,8 @@ end $$;
 -- Resolve an entity reference: "Ari", {"name":"Ari","kind":"person"} or {"id":"..."}.
 -- Exact name/alias only. A nickname never silently merges two people (self-atlas rule).
 create or replace function public.resolve_entity(
-  p_owner uuid, p_ref jsonb, p_actor text, p_client text, p_allow_create boolean default true
+  p_owner uuid, p_ref jsonb, p_actor text, p_client text, p_allow_create boolean default true,
+  p_sensitivity text default 'normal'
 ) returns uuid
 language plpgsql security definer set search_path = public as $$
 declare
@@ -99,8 +101,9 @@ begin
     raise exception 'entity "%" does not exist yet; pass {"name": "%", "kind": ...} to create it', v_name, v_name;
   end if;
 
-  insert into entities (owner_id, kind, name, created_by)
-  values (p_owner, v_kind, v_name, p_actor) returning id into v_id;
+  -- an entity first introduced by sensitive evidence is itself sensitive
+  insert into entities (owner_id, kind, name, sensitivity, created_by)
+  values (p_owner, v_kind, v_name, coalesce(p_sensitivity, 'normal'), p_actor) returning id into v_id;
   insert into events (owner_id, actor, client, op, entity_id, data)
   values (p_owner, p_actor, p_client, 'create_entity', v_id, jsonb_build_object('name', v_name, 'kind', v_kind));
   return v_id;
@@ -120,6 +123,8 @@ begin
   if c.id is null then raise exception 'claim % not found', p_claim; end if;
   if c.status <> 'pending' then raise exception 'claim % is %, not pending', p_claim, c.status; end if;
   select * into p from predicates where key = c.predicate;
+  -- one writer per (entity, predicate) slot at a time, so the conflict checks below can't race
+  perform pg_advisory_xact_lock(hashtextextended(c.entity_id::text || ':' || c.predicate, 0));
 
   if c.op = 'assert' then
     -- exact duplicate of something already current
@@ -237,15 +242,31 @@ begin
       v_val_entity := t.value_entity_id; v_val_text := t.value_text; v_val_date := t.value_date;
       v_val_num := t.value_num; v_val_unit := t.value_unit; v_val_enum := t.value_enum;
       v_text := coalesce(nullif(trim(o->>'text'), ''), 'No longer true: ' || t.text);
+      v_sens := coalesce(o->>'sensitivity', t.sensitivity);
+      if public.sensitivity_rank(v_sens) is null
+         or public.sensitivity_rank(v_sens) < greatest(public.sensitivity_rank(s.sensitivity), public.sensitivity_rank(t.sensitivity)) then
+        raise exception 'op %: retraction cannot be less sensitive than its source or target', i;
+      end if;
     else
       select * into p from predicates
        where key = o->>'predicate' and (owner_id is null or owner_id = v_owner);
       if p.key is null then raise exception 'op %: unknown predicate "%"', i, o->>'predicate'; end if;
 
+      v_sens := coalesce(o->>'sensitivity',
+                  case when public.sensitivity_rank(p.min_sensitivity) > public.sensitivity_rank(s.sensitivity)
+                       then p.min_sensitivity else s.sensitivity end);
+      if public.sensitivity_rank(v_sens) is null then raise exception 'op %: bad sensitivity "%"', i, v_sens; end if;
+      if public.sensitivity_rank(v_sens) < public.sensitivity_rank(s.sensitivity)
+         or (public.sensitivity_rank(v_sens) = public.sensitivity_rank(s.sensitivity) and v_sens <> s.sensitivity)
+         or public.sensitivity_rank(v_sens) < public.sensitivity_rank(p.min_sensitivity) then
+        raise exception 'op %: sensitivity "%" would downgrade the source (%) or predicate minimum (%)',
+          i, v_sens, s.sensitivity, p.min_sensitivity;
+      end if;
+
       if v_op = 'supersede' and o->'entity' is null then
         v_entity := t.entity_id;
       else
-        v_entity := public.resolve_entity(v_owner, o->'entity', v_actor, p_client);
+        v_entity := public.resolve_entity(v_owner, o->'entity', v_actor, p_client, true, v_sens);
       end if;
       if v_op = 'supersede' and (v_entity <> t.entity_id or p.key <> t.predicate) then
         raise exception 'op %: supersede must keep the same entity and predicate as its target', i;
@@ -260,7 +281,7 @@ begin
       end if;
       case p.value_type
         when 'entity' then
-          v_val_entity := public.resolve_entity(v_owner, o->'value', v_actor, p_client);
+          v_val_entity := public.resolve_entity(v_owner, o->'value', v_actor, p_client, true, v_sens);
           select kind into v_val_kind from entities where id = v_val_entity;
           if not (v_val_kind = any (p.object_kinds) or '*' = any (p.object_kinds)) then
             raise exception 'op %: "%" expects a % value, got a %', i, p.key, array_to_string(p.object_kinds, '/'), v_val_kind;
@@ -311,17 +332,6 @@ begin
       raise exception 'op %: corrections need confirmed evidence', i;
     end if;
 
-    v_sens := coalesce(o->>'sensitivity',
-                case when public.sensitivity_rank(p.min_sensitivity) > public.sensitivity_rank(s.sensitivity)
-                     then p.min_sensitivity else s.sensitivity end);
-    if public.sensitivity_rank(v_sens) is null then raise exception 'op %: bad sensitivity "%"', i, v_sens; end if;
-    if public.sensitivity_rank(v_sens) < public.sensitivity_rank(s.sensitivity)
-       or (public.sensitivity_rank(v_sens) = public.sensitivity_rank(s.sensitivity) and v_sens <> s.sensitivity)
-       or public.sensitivity_rank(v_sens) < public.sensitivity_rank(p.min_sensitivity) then
-      raise exception 'op %: sensitivity "%" would downgrade the source (%) or predicate minimum (%)',
-        i, v_sens, s.sensitivity, p.min_sensitivity;
-    end if;
-
     begin
       v_from := (o->>'valid_from')::date; v_to := (o->>'valid_to')::date;
     exception when others then raise exception 'op %: valid_from/valid_to must be YYYY-MM-DD', i; end;
@@ -347,7 +357,7 @@ begin
       v_proj_id := public.resolve_entity(v_owner,
                      case when jsonb_typeof(v_proj) = 'string'
                           then jsonb_build_object('name', v_proj #>> '{}', 'kind', 'project') else v_proj end,
-                     v_actor, p_client);
+                     v_actor, p_client, true, v_sens);
       if (select kind from entities where id = v_proj_id) <> 'project' then
         raise exception 'op %: "%" is not a project', i, v_proj;
       end if;
@@ -373,6 +383,17 @@ begin
       'id', v_id, 'op', v_op, 'predicate', p.key, 'text', v_text,
       'status', case when v_is_agent then 'pending' else (select status from claims where id = v_id) end);
   end loop;
+
+  -- the source body holds the evidence verbatim, so it must be as protected as its most sensitive claim
+  update sources set sensitivity = x.sens
+    from (select case when count(distinct c.sensitivity) filter (where public.sensitivity_rank(c.sensitivity) = max_rank) > 1
+                      then 'intimate'   -- e.g. health + financial in one source: protect above both
+                      else max(c.sensitivity) filter (where public.sensitivity_rank(c.sensitivity) = max_rank) end as sens
+            from claims c,
+                 (select max(public.sensitivity_rank(sensitivity)) as max_rank from claims where source_id = s.id) m
+           where c.source_id = s.id
+           group by m.max_rank) x
+   where sources.id = s.id and public.sensitivity_rank(x.sens) > public.sensitivity_rank(sources.sensitivity);
 
   return jsonb_build_object(
     'source_id', s.id,
@@ -684,6 +705,6 @@ grant execute on function public.word_tokens(text)                        to aut
 grant execute on function public.has_lexical_anchor(text, text)           to authenticated;
 -- internal only: Supabase grants execute to authenticated by default, so revoke explicitly
 revoke execute on function public.apply_claim(uuid, text, text, text)                 from authenticated;
-revoke execute on function public.resolve_entity(uuid, jsonb, text, text, boolean)    from authenticated;
+revoke execute on function public.resolve_entity(uuid, jsonb, text, text, boolean, text) from authenticated;
 revoke execute on function public.ensure_self(uuid)                                   from authenticated;
 grant select on public.stale_claims, public.slot_conflicts to authenticated;

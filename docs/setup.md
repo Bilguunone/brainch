@@ -1,0 +1,53 @@
+# Setting up a Bower backend
+
+## 1. Supabase project
+
+Create a project in your **personal** Supabase organization, not a work one. Then:
+
+```bash
+supabase link --project-ref <ref>
+supabase db push              # applies supabase/migrations
+supabase functions deploy mcp --no-verify-jwt
+```
+
+`--no-verify-jwt` matters. The MCP function has to answer unauthenticated requests itself with a `401` that points at its OAuth metadata. PostgREST still verifies every token on every rpc.
+
+Optional: set `BOWER_MCP_URL` as a function secret if you put the function behind a custom domain.
+
+## 2. OAuth (so Claude and ChatGPT can connect)
+
+In the dashboard, go to **Authentication → OAuth Server**:
+
+* Enable the OAuth 2.1 server.
+* Enable **dynamic client registration** (Claude and ChatGPT register themselves) and require user approval for every client.
+* Set the **authorization path** to the consent page (see below).
+
+Redirect URIs the clients use:
+
+* Claude apps: `https://claude.ai/api/mcp/auth_callback`
+* Claude Code: a loopback on any port (`http://localhost:<port>/callback`, `http://127.0.0.1:<port>/callback`)
+
+Discovery works like this. An unauthenticated call to `…/functions/v1/mcp` returns `401` with `WWW-Authenticate: Bearer resource_metadata=".../functions/v1/mcp/.well-known/oauth-protected-resource"`. That document names `…/auth/v1` as the authorization server.
+
+**Still to build:** the consent page. It's a small web page that shows the client asking for access and calls Supabase Auth's approve/deny endpoints. Supabase has a ready-made "OAuth Consent" block to start from.
+
+## 3. Add the connector
+
+* **Claude:** Settings → Connectors → Add custom connector → `https://<ref>.supabase.co/functions/v1/mcp`
+* **ChatGPT:** developer mode → add a connector with the same URL. Read tools are marked `readOnlyHint`, so only `propose` asks for confirmation.
+
+## What agents can and can't do
+
+| | Your app session | Agent (OAuth client token) |
+|---|---|---|
+| Read `normal` memories | yes | yes |
+| Read private / health / financial / intimate | yes | no (RLS) |
+| `propose` | lands directly | goes to the Inbox as `pending` |
+| `review` (Keep / Nope) | yes | refused |
+| Write tables directly | no | no |
+
+The app tells the two apart by the `client_id` claim that Supabase puts in OAuth-issued tokens.
+
+## Free tier warning
+
+Free projects pause after about a week with no activity, and a paused project silently breaks the connector. Move to Pro before you depend on it.

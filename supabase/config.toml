@@ -1,0 +1,7 @@
+# Only the bits Bower needs on top of `supabase init` defaults.
+project_id = "bower"
+
+[functions.mcp]
+# The MCP function answers unauthenticated requests itself (401 + OAuth metadata pointer),
+# so the gateway must not reject them first. PostgREST still verifies every token.
+verify_jwt = false

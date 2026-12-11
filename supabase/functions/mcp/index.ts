@@ -1,0 +1,370 @@
+// Bower MCP server: one Supabase edge function, stateless streamable HTTP (JSON responses).
+// 4 tools: search, get_entity, propose, history. Every tool call is ONE database rpc.
+//
+// Auth: Supabase Auth's OAuth 2.1 server issues the tokens. This function only forwards the
+// bearer token to PostgREST, so RLS + the SQL functions decide everything (including the
+// agent ceiling and "agents go to the Inbox").
+
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
+const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
+// Public URL of this function exactly as users paste it into Claude / ChatGPT.
+const MCP_URL = Deno.env.get("BOWER_MCP_URL") ?? `${SUPABASE_URL}/functions/v1/mcp`;
+const RESOURCE_METADATA_URL = `${MCP_URL}/.well-known/oauth-protected-resource`;
+
+const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const SERVER_INFO = { name: "bower", version: "0.1.0" };
+const EMBED_BUDGET_MS = 800; // cold model load can be slow: fall back to keywords instead of waiting
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, content-type, mcp-protocol-version, mcp-session-id",
+  "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+  "Access-Control-Expose-Headers": "WWW-Authenticate",
+};
+
+const INSTRUCTIONS = `Bower is the user's personal memory: atomic, source-backed claims about entities (people, projects, places, things, the user).
+Read before you advise: use search for questions, get_entity for one person/project (depth line|brief|full).
+Write with propose. Rules the server enforces:
+- Put the raw words the memory comes from in source.body, and classify it (source.sensitivity, source.confidence).
+- Every op needs a quote copied VERBATIM from source.body, and text that shares real words with that quote.
+- Never claim more confidence than the source, or less sensitivity.
+- Use only the listed predicates; use "note" when nothing fits. Don't invent predicates.
+- A single-valued fact (e.g. lives_in) that already exists must be changed with op "supersede" + target_id.
+- Everything you propose waits in the user's Inbox until they keep it. Say so briefly; don't claim it's saved.
+Don't save throwaway chatter, opt-outs ("don't save this", "off the record"), hypotheticals, or raw secrets.`;
+
+type Json = Record<string, unknown>;
+
+let predicateCache: { at: number; rows: { key: string; label: string; value_type: string; cardinality: string; enum_values: string[] | null }[] } | null = null;
+
+function tools(predicates: string[]) {
+  return [
+    {
+      name: "search",
+      title: "Search memories",
+      description: "Hybrid keyword + semantic search over the user's current memories. Returns claims with their entity, confidence and source quote.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "What to look for, in natural language." },
+          project: { type: "string", description: "Optional project entity id to scope the search to." },
+          limit: { type: "integer", minimum: 1, maximum: 50, default: 10 },
+        },
+        required: ["query"],
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    {
+      name: "get_entity",
+      title: "Get a person, project or thing",
+      description: "Look up one entity by name or id ('me' for the user). depth=line is one sentence, brief adds the summary or recent facts, full returns every current fact and inbound link. For projects, brief is the project context.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          ref: { type: "string", description: "Entity name, alias, id, or 'me'." },
+          depth: { type: "string", enum: ["line", "brief", "full"], default: "brief" },
+        },
+        required: ["ref"],
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    {
+      name: "propose",
+      title: "Propose memory changes",
+      description: "Propose new or corrected memories. All ops are validated together (all-or-nothing) and land in the user's Inbox as one card.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          source: {
+            type: "object",
+            properties: {
+              body: { type: "string", description: "The raw words this comes from, e.g. the user's message." },
+              title: { type: "string" },
+              kind: { type: "string", enum: ["chat", "file", "url", "voice", "import"], default: "chat" },
+              confidence: { type: "string", enum: ["uncertain", "inferred", "confirmed"] },
+              sensitivity: { type: "string", enum: ["normal", "private", "financial", "health", "intimate"] },
+            },
+            required: ["body", "confidence", "sensitivity"],
+          },
+          ops: {
+            type: "array",
+            minItems: 1,
+            maxItems: 50,
+            items: {
+              type: "object",
+              properties: {
+                op: { type: "string", enum: ["assert", "supersede", "retract"], default: "assert" },
+                target_id: { type: "string", description: "Claim id to supersede or retract." },
+                entity: {
+                  description: "'me', an existing name, {id}, or {name, kind} to create one.",
+                  oneOf: [
+                    { type: "string" },
+                    {
+                      type: "object",
+                      properties: {
+                        id: { type: "string" },
+                        name: { type: "string" },
+                        kind: { type: "string", enum: ["person", "project", "place", "org", "thing", "concept"] },
+                      },
+                    },
+                  ],
+                },
+                predicate: { type: "string", enum: predicates },
+                value: { description: "Type depends on the predicate: entity ref, text, YYYY-MM-DD, number or {num, unit}, or an enum value." },
+                text: { type: "string", description: "One atomic, readable statement." },
+                quote: { type: "string", description: "Exact span copied from source.body." },
+                confidence: { type: "string", enum: ["uncertain", "inferred", "confirmed"] },
+                sensitivity: { type: "string", enum: ["normal", "private", "financial", "health", "intimate"] },
+                valid_from: { type: "string", description: "YYYY-MM-DD" },
+                valid_to: { type: "string", description: "YYYY-MM-DD" },
+                projects: { type: "array", items: { type: "string" }, description: "Project names to tag this memory with." },
+                reason: { type: "string" },
+              },
+              required: ["quote"],
+            },
+          },
+        },
+        required: ["source", "ops"],
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    {
+      name: "history",
+      title: "Memory history",
+      description: "Every version of one memory, with who changed it, when and why.",
+      inputSchema: {
+        type: "object",
+        properties: { claim_id: { type: "string" } },
+        required: ["claim_id"],
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings: gte-small runs inside the edge runtime, so no third party sees memories.
+// ---------------------------------------------------------------------------
+
+// deno-lint-ignore no-explicit-any
+const SupabaseAI = (globalThis as any).Supabase?.ai;
+let embedSession: { run: (t: string, o: Json) => Promise<number[]> } | null = null;
+
+async function embed(text: string): Promise<string | null> {
+  if (!SupabaseAI) return null;
+  embedSession ??= new SupabaseAI.Session("gte-small");
+  const out = await embedSession!.run(text, { mean_pool: true, normalize: true });
+  return `[${Array.from(out).join(",")}]`;
+}
+
+function withBudget<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  return Promise.race([p.catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), ms))]);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP plumbing
+// ---------------------------------------------------------------------------
+
+function json(body: unknown, status = 200, extra: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS, "Content-Type": "application/json", ...extra },
+  });
+}
+
+function unauthorized() {
+  return json({ error: "unauthorized" }, 401, {
+    "WWW-Authenticate": `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`,
+  });
+}
+
+function rpcResult(id: unknown, result: unknown) {
+  return { jsonrpc: "2.0", id, result };
+}
+function rpcError(id: unknown, code: number, message: string) {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+function toolText(payload: unknown, isError = false) {
+  return { content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) }], isError };
+}
+
+function isAuthError(e: { code?: string; message?: string } | null) {
+  return !!e && (e.code === "PGRST301" || e.code === "PGRST302" || /jwt/i.test(e.message ?? ""));
+}
+
+class AuthError extends Error {}
+
+// ---------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------
+
+// deno-lint-ignore no-explicit-any
+async function callTool(db: any, name: string, args: Json) {
+  if (name === "search") {
+    const query = String(args.query ?? "").trim();
+    if (!query) return toolText("query is required", true);
+    const vec = await withBudget(embed(query), EMBED_BUDGET_MS);
+    const { data, error } = await db.rpc("search_claims", {
+      p_query: query,
+      p_embedding: vec,
+      p_project: args.project ?? null,
+      p_limit: args.limit ?? 10,
+    });
+    if (error) throw error;
+    // deno-lint-ignore no-explicit-any
+    (globalThis as any).EdgeRuntime?.waitUntil?.(backfillEmbeddings(db).catch(() => 0));
+    return toolText({ semantic: vec !== null, results: data });
+  }
+
+  if (name === "get_entity") {
+    const { data, error } = await db.rpc("get_entity", { p_ref: String(args.ref ?? ""), p_depth: args.depth ?? "brief" });
+    if (error) throw error;
+    return toolText(data);
+  }
+
+  if (name === "propose") {
+    const ops = Array.isArray(args.ops) ? (args.ops as Json[]) : [];
+    // embed on write (in parallel, within budget) so reads never pay for it
+    const vectors = await Promise.all(
+      ops.map((o) => (typeof o.text === "string" ? withBudget(embed(o.text), EMBED_BUDGET_MS * 2) : Promise.resolve(null))),
+    );
+    const withVectors = ops.map((o, i) => (vectors[i] ? { ...o, embedding: JSON.parse(vectors[i]!) } : o));
+    const { data, error } = await db.rpc("propose", { p_source: args.source ?? {}, p_ops: withVectors, p_client: "mcp" });
+    if (error) {
+      if (isAuthError(error)) throw new AuthError();
+      // validation failures go back to the model so it can fix the proposal
+      return toolText(`Rejected, nothing was saved: ${error.message}`, true);
+    }
+    return toolText({ ...data, note: "Waiting in the user's Bower Inbox until they keep it." });
+  }
+
+  if (name === "history") {
+    const { data, error } = await db.rpc("claim_history", { p_claim: args.claim_id });
+    if (error) throw error;
+    return toolText(data);
+  }
+
+  return toolText(`Unknown tool: ${name}`, true);
+}
+
+// Fill in embeddings that are missing (app writes, or writes that hit the cold-start budget).
+// deno-lint-ignore no-explicit-any
+async function backfillEmbeddings(db: any, max = 20): Promise<number> {
+  if (!SupabaseAI) return 0;
+  const { data, error } = await db.from("claims").select("id,text").is("embedding", null)
+    .in("status", ["active", "pending"]).limit(max);
+  if (error || !data?.length) return 0;
+  const items = [];
+  for (const row of data as { id: string; text: string }[]) {
+    const v = await embed(row.text).catch(() => null);
+    if (v) items.push({ id: row.id, embedding: JSON.parse(v) });
+  }
+  if (!items.length) return 0;
+  const { data: n } = await db.rpc("set_embeddings", { p_items: items });
+  return n ?? 0;
+}
+
+// deno-lint-ignore no-explicit-any
+async function predicateKeys(db: any): Promise<string[]> {
+  if (!predicateCache || Date.now() - predicateCache.at > 5 * 60_000) {
+    const { data, error } = await db.from("predicates").select("key,label,value_type,cardinality,enum_values").order("key");
+    if (error) throw error;
+    predicateCache = { at: Date.now(), rows: data };
+  }
+  return predicateCache.rows.map((r) => r.key);
+}
+
+// deno-lint-ignore no-explicit-any
+async function handle(db: any, msg: Json) {
+  const id = msg.id;
+  const method = msg.method as string;
+  const params = (msg.params ?? {}) as Json;
+
+  switch (method) {
+    case "initialize": {
+      const requested = String(params.protocolVersion ?? "");
+      return rpcResult(id, {
+        protocolVersion: SUPPORTED_PROTOCOLS.includes(requested) ? requested : SUPPORTED_PROTOCOLS[0],
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: SERVER_INFO,
+        instructions: INSTRUCTIONS,
+      });
+    }
+    case "ping":
+      return rpcResult(id, {});
+    case "tools/list": {
+      const preds = await predicateKeys(db);
+      const rows = predicateCache!.rows;
+      const list = tools(preds);
+      const propose = list.find((t) => t.name === "propose")!;
+      propose.description += " Predicates: " + rows
+        .map((r) => `${r.key} (${r.value_type}${r.enum_values ? ": " + r.enum_values.join("/") : ""}, ${r.cardinality})`)
+        .join("; ") + ".";
+      return rpcResult(id, { tools: list });
+    }
+    case "tools/call": {
+      try {
+        return rpcResult(id, await callTool(db, String(params.name), (params.arguments ?? {}) as Json));
+      } catch (e) {
+        if (e instanceof AuthError || isAuthError(e as { code?: string })) throw new AuthError();
+        return rpcResult(id, toolText(`Error: ${(e as Error).message ?? String(e)}`, true));
+      }
+    }
+    default:
+      if (id === undefined) return null; // notifications (e.g. notifications/initialized) get no reply
+      return rpcError(id, -32601, `Method not found: ${method}`);
+  }
+}
+
+Deno.serve(async (req) => {
+  const url = new URL(req.url);
+  if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
+
+  // Protected resource metadata (RFC 9728). Claude follows the pointer in the 401.
+  if (url.pathname.endsWith("/.well-known/oauth-protected-resource")) {
+    return json({
+      resource: MCP_URL,
+      authorization_servers: [`${SUPABASE_URL}/auth/v1`],
+      bearer_methods_supported: ["header"],
+      scopes_supported: ["openid", "email", "profile"],
+      resource_name: "Bower",
+    });
+  }
+
+  const auth = req.headers.get("Authorization") ?? "";
+  if (!/^Bearer\s+\S+/i.test(auth)) return unauthorized();
+
+  const db = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: { headers: { Authorization: auth } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  // Non-MCP helper for the app: POST /mcp/backfill embeds this user's claims that have none.
+  if (req.method === "POST" && url.pathname.endsWith("/backfill")) {
+    return json({ embedded: await backfillEmbeddings(db, 50) });
+  }
+
+  if (req.method === "GET") return json({ error: "this server does not open SSE streams" }, 405, { Allow: "POST" });
+  if (req.method !== "POST") return json({ error: "method not allowed" }, 405, { Allow: "POST" });
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json(rpcError(null, -32700, "Parse error"), 400);
+  }
+
+  try {
+    if (Array.isArray(body)) {
+      const out = (await Promise.all(body.map((m) => handle(db, m as Json)))).filter((r) => r !== null);
+      return out.length ? json(out) : new Response(null, { status: 202, headers: CORS });
+    }
+    const out = await handle(db, body as Json);
+    return out ? json(out) : new Response(null, { status: 202, headers: CORS });
+  } catch (e) {
+    if (e instanceof AuthError || isAuthError(e as { code?: string; message?: string })) return unauthorized();
+    return json(rpcError((body as Json)?.id ?? null, -32603, (e as Error).message ?? "Internal error"), 500);
+  }
+});

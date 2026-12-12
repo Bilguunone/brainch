@@ -213,8 +213,11 @@ async function callTool(db: any, name: string, args: Json) {
       p_limit: args.limit ?? 10,
     });
     if (error) throw error;
+    // Start the backfill unconditionally: with optional chaining on waitUntil, its argument was
+    // never evaluated when EdgeRuntime wasn't on globalThis, so missing embeddings never filled.
+    const backfill = backfillEmbeddings(db, 5).catch(() => 0);
     // deno-lint-ignore no-explicit-any
-    (globalThis as any).EdgeRuntime?.waitUntil?.(backfillEmbeddings(db).catch(() => 0));
+    (globalThis as any).EdgeRuntime?.waitUntil?.(backfill);
     return toolText({ semantic: vec !== null, results: data });
   }
 

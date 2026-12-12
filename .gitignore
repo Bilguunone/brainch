@@ -1,0 +1,9 @@
+.env
+.env.*
+supabase/.branches
+supabase/.temp
+.DS_Store
+node_modules/
+# never commit real memories
+*.private.*
+vault/

@@ -1,4 +1,4 @@
-# Setting up a Bower backend
+# Setting up a Brainch backend
 
 ## 1. Supabase project
 
@@ -12,7 +12,7 @@ supabase functions deploy mcp --no-verify-jwt
 
 `--no-verify-jwt` matters. The MCP function has to answer unauthenticated requests itself with a `401` that points at its OAuth metadata. PostgREST still verifies every token on every rpc.
 
-Optional: set `BOWER_MCP_URL` as a function secret if you put the function behind a custom domain.
+Optional: set `BRAINCH_MCP_URL` as a function secret if you put the function behind a custom domain.
 
 ## 2. OAuth (so Claude and ChatGPT can connect)
 

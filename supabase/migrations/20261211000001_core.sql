@@ -1,4 +1,4 @@
--- Bower memory engine v1: core schema.
+-- Brainch memory engine v1: core schema.
 -- Design doc: Sources -> Claims -> Entities, append-only, actor provenance on every event.
 -- Writes go ONLY through the security-definer functions in 20261211000002_functions.sql.
 -- Clients get read access through RLS; they never insert or update tables directly.
@@ -35,7 +35,7 @@ create table public.sources (
   sensitivity text not null default 'normal'
               check (sensitivity in ('normal','private','financial','health','intimate')),
   actor       text not null,            -- 'user' or 'agent:<oauth client_id>'
-  client      text,                     -- free label: claude.ai, chatgpt, bower-ios, importer:apple-music
+  client      text,                     -- free label: claude.ai, chatgpt, app, importer:apple-music
   created_at  timestamptz not null default now()
 );
 create index sources_owner_created on public.sources (owner_id, created_at desc);

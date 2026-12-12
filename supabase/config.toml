@@ -1,5 +1,5 @@
-# Only the bits Bower needs on top of `supabase init` defaults.
-project_id = "bower"
+# Only the bits Brainch needs on top of `supabase init` defaults.
+project_id = "brainch"
 
 [functions.mcp]
 # The MCP function answers unauthenticated requests itself (401 + OAuth metadata pointer),

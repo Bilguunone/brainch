@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PSQL=${PSQL:-"sudo -u postgres psql"}
-DB=bower_test
+DB=brainch_test
 
 $PSQL -q -c "drop database if exists $DB" -c "create database $DB" >/dev/null
 run() { $PSQL -q -v ON_ERROR_STOP=1 -d "$DB" -f "$1" >/dev/null; }

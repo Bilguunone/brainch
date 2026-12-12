@@ -39,7 +39,7 @@ select pg_temp.check(
      '{"kind":"typed","body":"I started building Lantern in April. Mira gives brutally honest feedback on my sketches.","confidence":"confirmed","sensitivity":"normal"}',
      '[{"entity":{"name":"Lantern","kind":"project"},"predicate":"status","value":"active","text":"Lantern is active.","quote":"I started building Lantern in April."},
        {"entity":{"name":"Mira","kind":"person"},"predicate":"trait","value":"gives brutally honest feedback","text":"Mira gives brutally honest feedback on sketches.","quote":"Mira gives brutally honest feedback on my sketches.","projects":["Lantern"]}]',
-     'bower-ios') ->> 'routed') = 'landed',
+     'app') ->> 'routed') = 'landed',
   'user write is routed straight to landed');
 
 select pg_temp.check((select count(*) = 2 from claims where status = 'active'), 'two active claims');

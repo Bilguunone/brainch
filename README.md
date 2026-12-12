@@ -1,6 +1,6 @@
-# Bower
+# Brainch
 
-Bower is a personal memory graph that you can see and edit in a native Mac and iOS app, and that AI agents like Claude and ChatGPT can read and update through an MCP connector.
+Brainch is a personal memory graph that you can see and edit in a native Mac and iOS app, and that AI agents like Claude and ChatGPT can read and update through an MCP connector.
 
 This repo holds the **backend**: a Supabase Postgres schema (the memory engine) and one edge function (the MCP server). The app comes later.
 
@@ -25,7 +25,7 @@ This repo holds the **backend**: a Supabase Postgres schema (the memory engine) 
 * **Curated predicates** (`lives_in`, `works_at`, `status`, `decided`, `prefers`…) with types, single- or multi-valued, and a staleness window. `note` covers everything else.
 * **Agent ceiling.** OAuth client tokens only ever see `normal`-sensitivity rows, enforced by RLS.
 
-Design doc: [Bower memory engine v1](https://claude.ai/artifact/VnNm3RT76BtVhwqRGZd8iP).
+Design doc: [Brainch memory engine v1](https://claude.ai/artifact/VnNm3RT76BtVhwqRGZd8iP).
 
 ## Layout
 

@@ -1,4 +1,4 @@
--- Bower memory engine v1: the write path (propose / review) and the read path
+-- Brainch memory engine v1: the write path (propose / review) and the read path
 -- (search_claims / get_entity / claim_history). Every MCP read is ONE call to one of these.
 
 -- ---------------------------------------------------------------------------
@@ -424,11 +424,11 @@ begin
   loop
     begin
       if p_decision = 'keep' then
-        perform public.apply_claim(v_id, 'user', 'bower-app', p_reason);
+        perform public.apply_claim(v_id, 'user', 'app', p_reason);
       else
         update claims set status = 'rejected', decided_at = now() where id = v_id;
         insert into events (owner_id, actor, client, op, claim_id, reason)
-        values (v_owner, 'user', 'bower-app', 'reject', v_id, p_reason);
+        values (v_owner, 'user', 'app', 'reject', v_id, p_reason);
       end if;
       v_out := v_out || jsonb_build_object('id', v_id, 'ok', true);
     exception when others then

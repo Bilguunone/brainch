@@ -1,4 +1,4 @@
-// Bower MCP server: one Supabase edge function, stateless streamable HTTP (JSON responses).
+// Brainch MCP server: one Supabase edge function, stateless streamable HTTP (JSON responses).
 // 4 tools: search, get_entity, propose, history. Every tool call is ONE database rpc.
 //
 // Auth: Supabase Auth's OAuth 2.1 server issues the tokens. This function only forwards the
@@ -10,11 +10,11 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 // Public URL of this function exactly as users paste it into Claude / ChatGPT.
-const MCP_URL = Deno.env.get("BOWER_MCP_URL") ?? `${SUPABASE_URL}/functions/v1/mcp`;
+const MCP_URL = Deno.env.get("BRAINCH_MCP_URL") ?? `${SUPABASE_URL}/functions/v1/mcp`;
 const RESOURCE_METADATA_URL = `${MCP_URL}/.well-known/oauth-protected-resource`;
 
 const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"];
-const SERVER_INFO = { name: "bower", version: "0.1.0" };
+const SERVER_INFO = { name: "brainch", version: "0.1.0" };
 const EMBED_BUDGET_MS = 800; // cold model load can be slow: fall back to keywords instead of waiting
 
 const CORS = {
@@ -24,7 +24,7 @@ const CORS = {
   "Access-Control-Expose-Headers": "WWW-Authenticate",
 };
 
-const INSTRUCTIONS = `Bower is the user's personal memory: atomic, source-backed claims about entities (people, projects, places, things, the user).
+const INSTRUCTIONS = `Brainch is the user's personal memory: atomic, source-backed claims about entities (people, projects, places, things, the user).
 Read before you advise: use search for questions, get_entity for one person/project (depth line|brief|full).
 Write with propose. Rules the server enforces:
 - Put the raw words the memory comes from in source.body, and classify it (source.sensitivity, source.confidence).
@@ -237,7 +237,7 @@ async function callTool(db: any, name: string, args: Json) {
       // validation failures go back to the model so it can fix the proposal
       return toolText(`Rejected, nothing was saved: ${error.message}`, true);
     }
-    return toolText({ ...data, note: "Waiting in the user's Bower Inbox until they keep it." });
+    return toolText({ ...data, note: "Waiting in the user's Brainch Inbox until they keep it." });
   }
 
   if (name === "history") {
@@ -329,7 +329,7 @@ Deno.serve(async (req) => {
       authorization_servers: [`${SUPABASE_URL}/auth/v1`],
       bearer_methods_supported: ["header"],
       scopes_supported: ["openid", "email", "profile"],
-      resource_name: "Bower",
+      resource_name: "Brainch",
     });
   }
 

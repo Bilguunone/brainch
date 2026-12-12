@@ -29,7 +29,20 @@ Redirect URIs the clients use:
 
 Discovery works like this. An unauthenticated call to `…/functions/v1/mcp` returns `401` with `WWW-Authenticate: Bearer resource_metadata=".../functions/v1/mcp/.well-known/oauth-protected-resource"`. That document names `…/auth/v1` as the authorization server.
 
-**Still to build:** the consent page. It's a small web page that shows the client asking for access and calls Supabase Auth's approve/deny endpoints. Supabase has a ready-made "OAuth Consent" block to start from.
+### The consent page (`web/oauth/consent/`)
+
+A static page, published to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` that touches `web/`. It signs you in with an email link, shows which app is asking and where it will send you back to, then calls `approveAuthorization` or `denyAuthorization`.
+
+One-time settings:
+
+* GitHub: **Settings → Pages → Source: GitHub Actions** (Pages on a free plan needs a public repo).
+* `web/config.js`: the project URL plus the **anon/publishable** key. That key is public by design, so never put the service-role key here.
+* Supabase **Authentication → URL Configuration**:
+  * Site URL: `https://bilguunone.github.io/brainch`
+  * Redirect URLs: add `https://bilguunone.github.io/brainch/**`
+* Supabase **Authentication → OAuth Server → Authorization Path**: `/oauth/consent/`
+
+Once your own account exists, consider turning off new sign-ups (**Authentication → Providers → Email**). Other people's data would be isolated by RLS anyway, but there's no reason to let strangers in.
 
 ## 3. Add the connector
 

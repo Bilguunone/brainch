@@ -16,6 +16,7 @@ const RESOURCE_METADATA_URL = `${MCP_URL}/.well-known/oauth-protected-resource`;
 const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const SERVER_INFO = { name: "brainch", version: "0.1.0" };
 const EMBED_BUDGET_MS = 800; // cold model load can be slow: fall back to keywords instead of waiting
+const BACKFILL_BUDGET_MS = 4_000; // per search: embed what fits, the next search picks up the rest
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -215,7 +216,8 @@ async function callTool(db: any, name: string, args: Json) {
     if (error) throw error;
     // Start the backfill unconditionally: with optional chaining on waitUntil, its argument was
     // never evaluated when EdgeRuntime wasn't on globalThis, so missing embeddings never filled.
-    const backfill = backfillEmbeddings(db, 5).catch(() => 0);
+    // Fill up to 25 per search (was 5, which took 50+ searches to cover a few hundred memories).
+    const backfill = backfillEmbeddings(db, 25, BACKFILL_BUDGET_MS).catch(() => 0);
     // deno-lint-ignore no-explicit-any
     (globalThis as any).EdgeRuntime?.waitUntil?.(backfill);
     return toolText({ semantic: vec !== null, results: data });
@@ -252,21 +254,32 @@ async function callTool(db: any, name: string, args: Json) {
   return toolText(`Unknown tool: ${name}`, true);
 }
 
-// Fill in embeddings that are missing (app writes, or writes that hit the cold-start budget).
+// Fill in embeddings that are missing (app writes, imports, or writes that hit the cold-start
+// budget). Stops at `max` rows or when `budgetMs` runs out, so a search never holds the worker long.
 // deno-lint-ignore no-explicit-any
-async function backfillEmbeddings(db: any, max = 20): Promise<number> {
+async function backfillEmbeddings(db: any, max = 20, budgetMs = BACKFILL_BUDGET_MS): Promise<number> {
   if (!SupabaseAI) return 0;
+  const deadline = Date.now() + budgetMs;
   const { data, error } = await db.from("claims").select("id,text").is("embedding", null)
-    .in("status", ["active", "pending"]).limit(max);
+    .in("status", ["active", "pending"]).order("created_at", { ascending: false }).limit(max);
   if (error || !data?.length) return 0;
   const items = [];
   for (const row of data as { id: string; text: string }[]) {
+    if (Date.now() > deadline) break;
     const v = await embed(row.text).catch(() => null);
     if (v) items.push({ id: row.id, embedding: JSON.parse(v) });
   }
   if (!items.length) return 0;
   const { data: n } = await db.rpc("set_embeddings", { p_items: items });
   return n ?? 0;
+}
+
+// How many of the caller's claims still have no embedding (agents only see normal ones).
+// deno-lint-ignore no-explicit-any
+async function missingEmbeddings(db: any): Promise<number | null> {
+  const { count, error } = await db.from("claims").select("id", { count: "exact", head: true })
+    .is("embedding", null).in("status", ["active", "pending"]);
+  return error ? null : count;
 }
 
 // deno-lint-ignore no-explicit-any
@@ -344,9 +357,17 @@ Deno.serve(async (req) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  // Non-MCP helper for the app: POST /mcp/backfill embeds this user's claims that have none.
+  // Non-MCP helper for the app: POST /mcp/backfill embeds this user's claims that have none,
+  // in batches until none are left or ~20 s pass. Call it again while `remaining` is above 0.
   if (req.method === "POST" && url.pathname.endsWith("/backfill")) {
-    return json({ embedded: await backfillEmbeddings(db, 50) });
+    const deadline = Date.now() + 20_000;
+    let embedded = 0;
+    while (Date.now() < deadline) {
+      const n = await backfillEmbeddings(db, 50, deadline - Date.now());
+      embedded += n;
+      if (n === 0) break; // nothing left, or nothing could be embedded: don't spin
+    }
+    return json({ embedded, remaining: await missingEmbeddings(db) });
   }
 
   if (req.method === "GET") return json({ error: "this server does not open SSE streams" }, 405, { Allow: "POST" });

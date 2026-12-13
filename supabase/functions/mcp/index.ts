@@ -3,7 +3,7 @@
 //
 // Auth: Supabase Auth's OAuth 2.1 server issues the tokens. This function only forwards the
 // bearer token to PostgREST, so RLS + the SQL functions decide everything (including the
-// agent ceiling and "agents go to the Inbox").
+// agent ceiling and "agents go to the Inbox" unless the user turned on Auto-add).
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -34,7 +34,8 @@ Write with propose. Rules the server enforces:
 - Never claim more confidence than the source, or less sensitivity.
 - Use only the listed predicates; use "note" when nothing fits. Don't invent predicates.
 - A single-valued fact (e.g. lives_in) that already exists must be changed with op "supersede" + target_id.
-- Everything you propose waits in the user's Inbox until they keep it. Say so briefly; don't claim it's saved.
+- What you propose usually waits in the user's Inbox until they keep it. If they turned on Auto-add, it lands right away;
+  each result's status says which (active = saved, pending = in the Inbox). Say so briefly; don't overclaim.
 Don't save throwaway chatter, opt-outs ("don't save this", "off the record"), hypotheticals, or raw secrets.`;
 
 type Json = Record<string, unknown>;
@@ -75,7 +76,7 @@ function tools(predicates: string[]) {
     {
       name: "propose",
       title: "Propose memory changes",
-      description: "Propose new or corrected memories. All ops are validated together (all-or-nothing) and land in the user's Inbox as one card.",
+      description: "Propose new or corrected memories. All ops are validated together (all-or-nothing) and land in the user's Inbox as one card, or are saved right away if the user turned on Auto-add (see each claim's status).",
       inputSchema: {
         type: "object",
         properties: {
@@ -253,7 +254,11 @@ async function callTool(db: any, name: string, args: Json) {
       // validation failures go back to the model so it can fix the proposal
       return toolText(`Rejected, nothing was saved: ${error.message}`, true);
     }
-    return toolText({ ...data, note: "Waiting in the user's Brainch Inbox until they keep it." });
+    const routed = (data as { routed?: string })?.routed;
+    const note = routed === "landed" ? "Saved to the user's Brainch memory (Auto-add is on)."
+      : routed === "mixed" ? "Partly saved (Auto-add is on); claims with status pending wait in the user's Inbox."
+      : "Waiting in the user's Brainch Inbox until they keep it.";
+    return toolText({ ...data, note });
   }
 
   if (name === "history") {

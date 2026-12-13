@@ -153,6 +153,14 @@ select pg_temp.check((select count(*) = 0 from public.search_claims('Naraa', nul
 select pg_temp.check((select bool_or(text like '%Supabase%') from public.search_claims('backend', null,
                         (select id from entities where name = 'Lantern'))), 'project scope includes project facts');
 
+-- short words: "AI" or "UI" must match by keyword alone (no embedding), filler words must not
+select public.propose('{"body":"I use AI to draft documents.","confidence":"confirmed","sensitivity":"normal"}',
+  '[{"entity":"me","predicate":"note","value":"uses AI to draft documents","text":"I use AI to draft documents.","quote":"I use AI to draft documents."}]');
+select pg_temp.check((select bool_or(text = 'I use AI to draft documents.') from public.search_claims('AI')),
+  'two-letter words like AI match by keyword');
+select pg_temp.check((select count(*) = 0 from public.search_claims('is it to me')),
+  'a query of only filler words matches nothing');
+
 -- semantic leg: a claim whose embedding matches the query vector is found with zero shared words
 select public.propose('{"body":"Saraa always calls out the dodge when I hide behind ten directions.","confidence":"confirmed","sensitivity":"normal"}',
   jsonb_build_array(jsonb_build_object('entity', jsonb_build_object('name','Saraa','kind','person'),

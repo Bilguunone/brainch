@@ -1,5 +1,5 @@
 // Brainch MCP server: one Supabase edge function, stateless streamable HTTP (JSON responses).
-// 4 tools: search, get_entity, propose, history. Every tool call is ONE database rpc.
+// 5 tools: search, get_entity, propose, history, open_questions. Every tool call is ONE database rpc.
 //
 // Auth: Supabase Auth's OAuth 2.1 server issues the tokens. This function only forwards the
 // bearer token to PostgREST, so RLS + the SQL functions decide everything (including the
@@ -9,12 +9,13 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
+const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 // Public URL of this function exactly as users paste it into Claude / ChatGPT.
 const MCP_URL = Deno.env.get("BRAINCH_MCP_URL") ?? `${SUPABASE_URL}/functions/v1/mcp`;
 const RESOURCE_METADATA_URL = `${MCP_URL}/.well-known/oauth-protected-resource`;
 
 const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"];
-const SERVER_INFO = { name: "brainch", version: "0.1.0" };
+const SERVER_INFO = { name: "brainch", version: "0.2.0" };
 const EMBED_BUDGET_MS = 800; // cold model load can be slow: fall back to keywords instead of waiting
 const BACKFILL_BUDGET_MS = 4_000; // per search: embed what fits, the next search picks up the rest
 
@@ -142,6 +143,16 @@ function tools(predicates: string[]) {
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
+    {
+      name: "open_questions",
+      title: "Memories worth checking",
+      description: "Memories that might be out of date (older than their predicate allows) or that conflict with another value for a single-valued fact. Ask the user about these when it fits the conversation. If something changed, propose op \"supersede\" or \"retract\" with its claim_id as target_id; if it's still true, tell them they can tap Still true in Brainch.",
+      inputSchema: {
+        type: "object",
+        properties: { limit: { type: "integer", minimum: 1, maximum: 50, default: 10 } },
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
   ];
 }
 
@@ -251,6 +262,12 @@ async function callTool(db: any, name: string, args: Json) {
     return toolText(data);
   }
 
+  if (name === "open_questions") {
+    const { data, error } = await db.rpc("claim_checks", { p_limit: Math.min(Number(args.limit ?? 10) || 10, 50) });
+    if (error) throw error;
+    return toolText({ questions: data });
+  }
+
   return toolText(`Unknown tool: ${name}`, true);
 }
 
@@ -272,6 +289,36 @@ async function backfillEmbeddings(db: any, max = 20, budgetMs = BACKFILL_BUDGET_
   if (!items.length) return 0;
   const { data: n } = await db.rpc("set_embeddings", { p_items: items });
   return n ?? 0;
+}
+
+// Operator sweep: embeds missing claims for every user with the service role (no RLS). Only
+// reachable with the project's service role key as the bearer token; the app never sends it.
+async function backfillAll(deadline: number): Promise<{ embedded: number; remaining: number | null }> {
+  const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY!, { auth: { persistSession: false, autoRefreshToken: false } });
+  let embedded = 0;
+  while (SupabaseAI && Date.now() < deadline) {
+    const { data, error } = await admin.from("claims").select("id,text").is("embedding", null)
+      .in("status", ["active", "pending"]).order("created_at", { ascending: false }).limit(25);
+    if (error || !data?.length) break;
+    let n = 0;
+    for (const row of data as { id: string; text: string }[]) {
+      if (Date.now() > deadline) break;
+      const v = await embed(row.text).catch(() => null);
+      if (!v) continue;
+      const { error: upErr } = await admin.from("claims").update({ embedding: v }).eq("id", row.id).is("embedding", null);
+      if (!upErr) n++;
+    }
+    embedded += n;
+    if (n === 0) break;
+  }
+  return { embedded, remaining: await missingEmbeddings(admin) };
+}
+
+function sameSecret(a: string, b: string | undefined): boolean {
+  if (!b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 // How many of the caller's claims still have no embedding (agents only see normal ones).
@@ -360,6 +407,9 @@ Deno.serve(async (req) => {
   // Non-MCP helper for the app: POST /mcp/backfill embeds this user's claims that have none,
   // in batches until none are left or ~20 s pass. Call it again while `remaining` is above 0.
   if (req.method === "POST" && url.pathname.endsWith("/backfill")) {
+    if (sameSecret(auth.replace(/^Bearer\s+/i, ""), SERVICE_ROLE_KEY)) {
+      return json(await backfillAll(Date.now() + 25_000));
+    }
     const deadline = Date.now() + 20_000;
     let embedded = 0;
     while (Date.now() < deadline) {

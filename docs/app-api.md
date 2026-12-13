@@ -44,3 +44,18 @@ All return a JSON array with one `{ "id", "ok", "error"? }` per id, so one bad i
 
 After writing from the app, call `POST /functions/v1/mcp/backfill` with the user's token so new
 memories get embeddings for semantic search (it returns `{ embedded, remaining }`).
+
+## Embeddings
+
+`claims.embedding` is `vector(384)` from **gte-small** (`Supabase/gte-small`), mean pooled and
+L2-normalized. Search queries are embedded on the server with the same model, so anything the app
+embeds itself must use exactly this model and settings; vectors from another model (such as
+Apple's built-in embedder) can't be compared with these.
+
+The free plan's edge functions get about 2 s of CPU per request, which is not enough to embed
+long memories there, so the server path can fail on them. Embedding on the device and writing
+the vector is the dependable route. Local gte-small output matches the server's (cosine 1.0 on
+spot checks).
+
+The operator backfill (`POST /functions/v1/mcp/backfill?n=5` with the service role key) embeds
+a few missing claims per call across all users.

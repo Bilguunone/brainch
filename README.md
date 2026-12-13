@@ -36,6 +36,7 @@ Design doc: [Brainch memory engine v1](https://claude.ai/artifact/VnNm3RT76BtVhw
 | `supabase/migrations/…_predicates.sql` | starter predicate vocabulary |
 | `supabase/migrations/…_app_home.sql` | what the app calls: `home_stats`, `claim_checks`, `inbox_cards`, `confirm_claims`, `retire_claims` ([docs/app-api.md](docs/app-api.md)) |
 | `supabase/migrations/…_auto_add.sql` | opt-in Auto-add: `get_settings`, `set_auto_add`, `auto_added`; agent writes land without the Inbox, sensitivity unchanged |
+| `supabase/migrations/…_accounts_and_limits.sql` | new-user setup, `delete_account`, the agent ceiling on project links, per-user rate limits |
 | `supabase/functions/mcp/` | the MCP server: `search`, `get_entity`, `propose`, `history`, `open_questions` |
 | `tests/` | engine tests against plain Postgres + pgvector |
 

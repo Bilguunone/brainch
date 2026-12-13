@@ -11,5 +11,5 @@ run() { $PSQL -q -v ON_ERROR_STOP=1 -d "$DB" -f "$1" >/dev/null; }
 
 run tests/local_supabase_stub.sql
 for f in supabase/migrations/*.sql; do run "$f"; done
-$PSQL -q -v ON_ERROR_STOP=1 -d "$DB" -f tests/engine_test.sql
+for t in tests/*_test.sql; do $PSQL -q -v ON_ERROR_STOP=1 -d "$DB" -f "$t"; done
 echo "engine tests passed"

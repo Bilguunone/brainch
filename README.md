@@ -34,7 +34,8 @@ Design doc: [Brainch memory engine v1](https://claude.ai/artifact/VnNm3RT76BtVhw
 | `supabase/migrations/…_core.sql` | the 7 tables, indexes, RLS |
 | `supabase/migrations/…_functions.sql` | `propose`, `review`, `search_claims`, `get_entity`, `claim_history`, `claims_as_of`, stale/conflict views |
 | `supabase/migrations/…_predicates.sql` | starter predicate vocabulary |
-| `supabase/functions/mcp/` | the MCP server: `search`, `get_entity`, `propose`, `history` |
+| `supabase/migrations/…_app_home.sql` | what the app calls: `home_stats`, `claim_checks`, `inbox_cards`, `confirm_claims`, `retire_claims` ([docs/app-api.md](docs/app-api.md)) |
+| `supabase/functions/mcp/` | the MCP server: `search`, `get_entity`, `propose`, `history`, `open_questions` |
 | `tests/` | engine tests against plain Postgres + pgvector |
 
 ## Run the tests

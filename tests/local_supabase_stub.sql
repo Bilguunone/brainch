@@ -23,3 +23,6 @@ $$;
 alter default privileges in schema public grant all on tables to anon, authenticated;
 alter default privileges in schema public grant all on sequences to anon, authenticated;
 alter default privileges in schema public grant execute on functions to anon, authenticated;
+
+-- Supabase Auth's OAuth server keeps registered apps here; actor_label reads client_name.
+create table if not exists auth.oauth_clients (id uuid primary key, client_name text);

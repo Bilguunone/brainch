@@ -291,25 +291,22 @@ async function backfillEmbeddings(db: any, max = 20, budgetMs = BACKFILL_BUDGET_
   return n ?? 0;
 }
 
-// Operator sweep: embeds missing claims for every user with the service role (no RLS). Only
-// reachable with the project's service role key as the bearer token; the app never sends it.
-async function backfillAll(deadline: number): Promise<{ embedded: number; remaining: number | null }> {
+// Operator sweep: embeds a few missing claims for every user with the service role (no RLS).
+// Only reachable with the project's service role key as the bearer token; the app never sends it.
+// Kept small per request because the free tier kills workers that use too much CPU; call it in
+// a loop until remaining is 0.
+async function backfillAll(max: number): Promise<{ embedded: number; remaining: number | null }> {
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY!, { auth: { persistSession: false, autoRefreshToken: false } });
   let embedded = 0;
-  while (SupabaseAI && Date.now() < deadline) {
-    const { data, error } = await admin.from("claims").select("id,text").is("embedding", null)
-      .in("status", ["active", "pending"]).order("created_at", { ascending: false }).limit(25);
-    if (error || !data?.length) break;
-    let n = 0;
-    for (const row of data as { id: string; text: string }[]) {
-      if (Date.now() > deadline) break;
+  if (SupabaseAI) {
+    const { data } = await admin.from("claims").select("id,text").is("embedding", null)
+      .in("status", ["active", "pending"]).order("created_at", { ascending: false }).limit(max);
+    for (const row of (data ?? []) as { id: string; text: string }[]) {
       const v = await embed(row.text).catch(() => null);
       if (!v) continue;
-      const { error: upErr } = await admin.from("claims").update({ embedding: v }).eq("id", row.id).is("embedding", null);
-      if (!upErr) n++;
+      const { error } = await admin.from("claims").update({ embedding: v }).eq("id", row.id).is("embedding", null);
+      if (!error) embedded++;
     }
-    embedded += n;
-    if (n === 0) break;
   }
   return { embedded, remaining: await missingEmbeddings(admin) };
 }
@@ -408,7 +405,8 @@ Deno.serve(async (req) => {
   // in batches until none are left or ~20 s pass. Call it again while `remaining` is above 0.
   if (req.method === "POST" && url.pathname.endsWith("/backfill")) {
     if (sameSecret(auth.replace(/^Bearer\s+/i, ""), SERVICE_ROLE_KEY)) {
-      return json(await backfillAll(Date.now() + 25_000));
+      const n = Math.min(Math.max(Number(url.searchParams.get("n")) || 5, 1), 25);
+      return json(await backfillAll(n));
     }
     const deadline = Date.now() + 20_000;
     let embedded = 0;

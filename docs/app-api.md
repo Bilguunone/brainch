@@ -45,6 +45,34 @@ All return a JSON array with one `{ "id", "ok", "error"? }` per id, so one bad i
 After writing from the app, call `POST /functions/v1/mcp/backfill` with the user's token so new
 memories get embeddings for semantic search (it returns `{ embedded, remaining }`).
 
+## Auto-add
+
+An opt-in setting, off by default. When it's on, an agent's new and corrected memories are kept
+right away instead of waiting in the Inbox.
+
+| Call | Use |
+| --- | --- |
+| `get_settings()` | `{ "auto_add": false }` for the You screen toggle. |
+| `set_auto_add(p_on boolean)` | Turns it on or off; returns the settings. Agents can't call either. |
+| `auto_added(p_since timestamptz = start of today UTC, p_limit int = 100)` | The "N added today" line: `{ since, count, items[] }`. |
+
+Each item is `{ id, op, predicate, text, entity{id,name}, sensitivity, status, shared, writer, at }`.
+`shared` is `sensitivity = 'normal'`, the only tier agents can read. Undo is `retire_claims` on
+the ids, and an undone item then shows `status: "retracted"`.
+
+What still holds when it's on:
+- **Sensitivity is unchanged.** Health, financial, intimate and private memories (and predicates
+  that default to private, such as `lives_in`) land hidden from agents. The can't-drop rule still
+  applies, so an agent can't land something as shared that its source marks sensitive.
+- **Retractions from agents still wait in the Inbox.** Removing a memory stays a human decision.
+- **A write that can't apply waits instead of failing**, for example a second value for a
+  single-value slot. `propose` then returns `routed: "mixed"` and per-claim `status`.
+- Undoing an auto-added *correction* retires the new value; the old one stays superseded, so
+  restore it by typing it again.
+
+`propose` returns `routed`: `landed`, `inbox` or `mixed`. Every auto-landed claim has an `accept`
+event with the agent as actor and client `auto-add`.
+
 ## Embeddings
 
 `claims.embedding` is `vector(384)` from **gte-small** (`Supabase/gte-small`), mean pooled and

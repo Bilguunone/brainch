@@ -1,0 +1,18 @@
+event: start
+data: {"conversation_id":"0d0a3c1e-5b7a-4f43-9a51-6f0c2b1e9a01","title":"What is Wren building?","user_message_id":"11111111-2222-4333-8444-000000000201","attachments":[{"id":"11111111-2222-4333-8444-000000000202","type":"memory","title":"Wren is saving for a sabbatical","ref_id":"11111111-2222-4333-8444-000000000203","private":true}],"request_id":"11111111-2222-4333-8444-000000000204"}
+
+event: references
+data: {"entities":[],"claims":[{"id":"11111111-2222-4333-8444-000000000203","entity_id":"a1e5c7d9-3b2f-4a6e-8c1d-5f7b9e2a4c11"}]}
+
+event: text
+data: {"delta":"That memory says Wren is saving for a sabbatical next year."}
+
+event: references
+data: {"entities":[],"claims":[{"id":"11111111-2222-4333-8444-000000000203","entity_id":"a1e5c7d9-3b2f-4a6e-8c1d-5f7b9e2a4c11"}]}
+
+event: actions
+data: {"actions":[]}
+
+event: done
+data: {"assistant_message_id":"11111111-2222-4333-8444-000000000205","status":"complete","usage":{"input_tokens":8,"output_tokens":60,"cache_read_input_tokens":5600,"cache_creation_input_tokens":0}}
+

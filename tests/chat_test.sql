@@ -103,10 +103,13 @@ select public.set_auto_add(false);
 
 -- ===== 3. A's conversation ===================================================
 insert into chat_conversations (id, title) values ('c0c0c0c0-0000-4000-8000-000000000001', 'Bees');
-insert into chat_messages (id, conversation_id, role, text, api_json)
-values ('c0c0c0c0-0000-4000-8000-000000000002', 'c0c0c0c0-0000-4000-8000-000000000001', 'user', 'What does Wren do?', '[{"type":"text","text":"What does Wren do?"}]');
-insert into chat_attachments (conversation_id, message_id, type, summary, body, sensitivity)
-values ('c0c0c0c0-0000-4000-8000-000000000001', 'c0c0c0c0-0000-4000-8000-000000000002', 'photo', 'Hives in a garden.', 'Hives in a garden.', 'private');
+-- messages and attachments are written by the chat function (service role) since the lockdown
+reset role;
+insert into chat_messages (id, conversation_id, owner_id, role, text, api_json)
+values ('c0c0c0c0-0000-4000-8000-000000000002', 'c0c0c0c0-0000-4000-8000-000000000001', '77777777-7777-7777-7777-777777777777', 'user', 'What does Wren do?', '[{"type":"text","text":"What does Wren do?"}]');
+insert into chat_attachments (owner_id, conversation_id, message_id, type, summary, body, sensitivity)
+values ('77777777-7777-7777-7777-777777777777', 'c0c0c0c0-0000-4000-8000-000000000001', 'c0c0c0c0-0000-4000-8000-000000000002', 'photo', 'Hives in a garden.', 'Hives in a garden.', 'private');
+set role authenticated;
 
 select pg_temp.check((select count(*) = 1 from chat_conversations), 'A sees their conversation');
 select pg_temp.check((select owner_id = '77777777-7777-7777-7777-777777777777' from chat_conversations),
@@ -123,7 +126,7 @@ select pg_temp.check((select count(*) = 0 from chat_conversations) and (select c
                      and (select count(*) = 0 from chat_attachments),
   'the chat agent session cannot read conversations, messages or attachments');
 select pg_temp.expect_error(format($$insert into chat_messages (conversation_id, role, api_json) values (%L, 'assistant', '[]')$$, 'c0c0c0c0-0000-4000-8000-000000000001'),
-  '%row-level security%');
+  '%permission denied%');
 
 select pg_temp.as_('77777777-7777-7777-7777-777777777777', 'dddddddd-dddd-dddd-dddd-dddddddddddd');
 select pg_temp.check((select count(*) = 0 from chat_conversations) and (select count(*) = 0 from chat_messages)
@@ -142,9 +145,9 @@ select pg_temp.check(pg_temp.affected($$update chat_conversations set title = 'm
 select pg_temp.check(pg_temp.affected($$delete from chat_messages where conversation_id = 'c0c0c0c0-0000-4000-8000-000000000001'$$) = 0,
   'B cannot delete A''s messages');
 select pg_temp.expect_error(format($$insert into chat_messages (conversation_id, role, api_json) values (%L, 'user', '[]')$$, 'c0c0c0c0-0000-4000-8000-000000000001'),
-  '%row-level security%');
+  '%permission denied%');
 select pg_temp.expect_error(format($$insert into chat_attachments (conversation_id, type, summary, body) values (%L, 'file', 'x', 'x')$$, 'c0c0c0c0-0000-4000-8000-000000000001'),
-  '%row-level security%');
+  '%permission denied%');
 select pg_temp.expect_error($$insert into chat_conversations (owner_id, title) values ('77777777-7777-7777-7777-777777777777', 'forged')$$,
   '%row-level security%');
 select pg_temp.check(not public.chat_claim_turn('c0c0c0c0-0000-4000-8000-000000000001', 60), 'B cannot claim a turn in A''s conversation');

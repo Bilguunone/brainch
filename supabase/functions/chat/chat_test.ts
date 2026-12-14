@@ -76,7 +76,7 @@ Deno.test("save_memories: the source body is server text and never below the att
 
 Deno.test("save_memories: unknown sources are refused before touching the database", async () => {
   const db = { rpc: () => Promise.reject(new Error("should not be called")) };
-  const out = await runTool({ agentDb: db, source: () => Promise.resolve(null) }, "save_memories", {
+  const out = await runTool({ agentDb: db, source: () => Promise.resolve(null), cite: () => Promise.resolve("") }, "save_memories", {
     from: "somewhere", confidence: "confirmed", sensitivity: "normal", ops: [{ quote: "x" }],
   });
   assert(out.isError);
@@ -92,7 +92,7 @@ Deno.test("save_memories: a valid call proposes with the built source and the ch
     },
   };
   const out = await runTool(
-    { agentDb: db, source: () => Promise.resolve({ body: "I moved to Lisbon.", title: null, kind: "chat", floor: "normal" }) },
+    { agentDb: db, source: () => Promise.resolve({ body: "I moved to Lisbon.", title: null, kind: "chat", floor: "normal" }), cite: () => Promise.resolve("") },
     "save_memories",
     { from: "message", confidence: "confirmed", sensitivity: "normal", ops: [{ entity: "me", predicate: "lives_in", value: "Lisbon", text: "Lives in Lisbon.", quote: "moved to Lisbon" }] },
   );
@@ -102,6 +102,27 @@ Deno.test("save_memories: a valid call proposes with the built source and the ch
   assertEquals((sent.p_source as Record<string, unknown>).body, "I moved to Lisbon.");
   assert(out.content.includes("Inbox"));
   assertEquals((out.memories as { routed: string }).routed, "inbox");
+});
+
+Deno.test("save_memories: blocked on a retried or regenerated message, before touching the database", async () => {
+  const db = { rpc: () => Promise.reject(new Error("should not be called")) };
+  const out = await runTool({
+    agentDb: db, cite: () => Promise.resolve(""), savesBlocked: "already saved",
+    source: () => Promise.resolve({ body: "I moved to Lisbon.", title: null, kind: "chat", floor: "normal" }),
+  }, "save_memories", { from: "message", confidence: "confirmed", sensitivity: "normal", ops: [{ op: "retract", target_id: "x", quote: "x" }] });
+  assert(out.isError);
+  assertEquals(out.content, "already saved");
+});
+
+Deno.test("read tools report their candidates; cite goes to the context", async () => {
+  const db = { rpc: () => Promise.resolve({ data: { found: true, entity: { id: "00000000-0000-4000-8000-000000000001" }, claims: [] }, error: null }) };
+  let cited: unknown = null;
+  const ctx = { agentDb: db, source: () => Promise.resolve(null), cite: (i: Record<string, unknown>) => { cited = i; return Promise.resolve("Cited 0 memories."); } };
+  const out = await runTool(ctx, "get_entity", { ref: "Wren" });
+  assertEquals(out.candidates?.entities, ["00000000-0000-4000-8000-000000000001"]);
+  const c = await runTool(ctx, "cite", { claim_ids: [] });
+  assertEquals(c.content, "Cited 0 memories.");
+  assertEquals(cited, { claim_ids: [] });
 });
 
 Deno.test("history: stored rows replay byte for byte, tool loops included", () => {

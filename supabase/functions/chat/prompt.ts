@@ -27,7 +27,12 @@ Saving:
 - Classify honestly: confidence is what the source supports, and sensitivity is never lower than the source. Health, money, intimate and other private details are not "normal".
 - A single-valued fact that already exists (lives_in, works_at, status...) changes with op "supersede" and the old claim's id as target_id. Search first to find it.
 - Every result says where it went: status active means saved, pending means it waits in the user's Inbox for them to keep. Tell the user which, in a few words. Never say you saved something that is pending.
-- open_questions lists memories that may be out of date. Bring one up only when it fits the conversation.`;
+- open_questions lists memories that may be out of date. Bring one up only when it fits the conversation.
+
+Citing:
+- When your answer relies on memories you looked up or the user attached, call cite once, after looking things up and before writing the answer. List only the claim ids and entity ids you actually use, most relevant first. Leave out anything you only glanced at.
+- open_topics (optional, at most two) names entity ids worth opening in the app because the answer is about them. Skip it otherwise.
+- Don't mention ids or the cite tool in your answer.`;
 
 export const CHAT_CLIENT = "brainch-chat"; // sources.client / claims.client for chat writes
 
@@ -70,6 +75,18 @@ export function chatTools(predicates: Predicate[]): Tool[] {
       name: "open_questions",
       description: "Memories that might be out of date or that conflict with another value.",
       input_schema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 50 } } },
+    },
+    {
+      name: "cite",
+      description: "Record which memories and entities your answer actually relies on, most relevant first, and optionally which topics the app should offer to open. Only ids returned by your lookups or attached by the user count.",
+      input_schema: {
+        type: "object",
+        properties: {
+          claim_ids: { type: "array", items: { type: "string" }, maxItems: 12 },
+          entity_ids: { type: "array", items: { type: "string" }, maxItems: 6 },
+          open_topics: { type: "array", items: { type: "string" }, maxItems: 2, description: "Entity ids the answer is about." },
+        },
+      },
     },
     {
       name: "save_memories",
@@ -139,6 +156,8 @@ export function toolLabel(name: string, input: Record<string, unknown>): string 
       return "Checking what might be out of date";
     case "save_memories":
       return "Saving memories";
+    case "cite":
+      return "Citing memories";
     default:
       return "Working";
   }

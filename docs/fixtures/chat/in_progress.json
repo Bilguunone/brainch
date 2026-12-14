@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "in_progress",
+    "message": "Still answering this request. Read the conversation or retry in a moment.",
+    "conversation_id": "0d0a3c1e-5b7a-4f43-9a51-6f0c2b1e9a01",
+    "user_message_id": "7f3c9b2a-1d4e-4c6b-8a2f-3e5d7c9b1a02"
+  }
+}

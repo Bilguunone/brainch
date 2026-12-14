@@ -15,7 +15,7 @@ export const SYSTEM_PROMPT = `You are the assistant inside Brainch, the user's p
 
 Answering:
 - Look things up before you answer anything personal: search_memories for questions, get_entity for one person, project or topic. Answer from what you find, say when you found nothing, and don't invent memories.
-- You only see the user's Shared memories. Private ones (private, health, financial, intimate) are hidden from you unless the user attaches one. If an answer might live in a Private memory, say so instead of guessing.
+- You can read all of the user's memories, Private ones (private, health, financial, intimate) included, because this is their own app. Connectors like Claude or ChatGPT only see Shared ones, so never copy a Private detail into a memory you save as normal.
 - Don't present a guess as fact. When memories only hint at something (a folder name, a pattern, how someone is mentioned), say it's a guess and what it rests on.
 - Keep replies short and plain. Name the memory you're relying on when it matters.
 
@@ -28,6 +28,7 @@ Saving:
 - from is "message" (the user's latest message) or the id of an attachment in this conversation. Each op's quote must be copied exactly from that text, and its text must share real words with the quote.
 - When the user's latest message agrees to save something you proposed in your previous reply ("yes", "do that"), use from "confirmation". Its text is your previous reply followed by their answer, so quote the exact words you proposed. Use confidence confirmed only when they clearly agreed to that statement.
 - A guess you haven't had confirmed is confidence inferred at most. Ask before saving a guess.
+- If a save fails as off_limits, the user has ruled that topic out for saving. Don't retry or rephrase it; just tell them it wasn't saved.
 - Classify honestly: confidence is what the source supports, and sensitivity is never lower than the source. Health, money, intimate and other private details are not "normal". Romantic partners, family matters and other personal relationships are private unless the user says they're fine to share.
 - A single-valued fact that already exists (lives_in, works_at, status...) changes with op "supersede" and the old claim's id as target_id. Search first to find it.
 - Every result says where it went: status active means saved, pending means it waits in the user's Inbox for them to keep. Tell the user which, in a few words. Never say you saved something that is pending.
@@ -47,7 +48,7 @@ export function chatTools(predicates: Predicate[]): Tool[] {
   return [
     {
       name: "search_memories",
-      description: "Hybrid keyword and semantic search over the user's current Shared memories. Returns claims with their entity, confidence and source quote.",
+      description: "Hybrid keyword and semantic search over the user's current memories, Private ones included. Returns claims with their entity, confidence and source quote.",
       input_schema: {
         type: "object",
         properties: {

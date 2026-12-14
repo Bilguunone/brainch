@@ -3,7 +3,7 @@
 // apply exactly as they do for Claude or ChatGPT.
 
 import {
-  AuthError, claimHistory, getEntity, type Json, openQuestions, proposeMemories, searchMemories,
+  AuthError, claimHistory, getEntity, type Json, logRead, openQuestions, proposeMemories, searchMemories,
 } from "../_shared/memory.ts";
 import { isSensitivity, type Sensitivity, stricter } from "./attachments.ts";
 import { CHAT_CLIENT } from "./prompt.ts";
@@ -34,8 +34,10 @@ function ok(payload: unknown): ToolOutcome {
 function fail(message: string): ToolOutcome {
   return { content: message, isError: true };
 }
-function read(tool: string, input: Record<string, unknown>, payload: unknown): ToolOutcome {
-  return { ...ok(payload), candidates: candidatesFrom(tool, input, payload) };
+function read(ctx: ToolContext, tool: string, input: Record<string, unknown>, payload: unknown): ToolOutcome {
+  const candidates = candidatesFrom(tool, input, payload);
+  logRead(ctx.agentDb, tool, candidates);
+  return { ...ok(payload), candidates };
 }
 
 // Builds the propose source from server-held text. The model never supplies the body itself, so a
@@ -59,15 +61,15 @@ export async function runTool(ctx: ToolContext, name: string, input: Record<stri
     switch (name) {
       case "search_memories":
         if (typeof input.query !== "string" || !input.query.trim()) return fail("query is required");
-        return read(name, input, await searchMemories(ctx.agentDb, input as { query: string }));
+        return read(ctx, name, input, await searchMemories(ctx.agentDb, input as { query: string }));
       case "get_entity":
         if (typeof input.ref !== "string" || !input.ref.trim()) return fail("ref is required");
-        return read(name, input, await getEntity(ctx.agentDb, input.ref, input.depth ?? "brief"));
+        return read(ctx, name, input, await getEntity(ctx.agentDb, input.ref, input.depth ?? "brief"));
       case "memory_history":
         if (typeof input.claim_id !== "string") return fail("claim_id is required");
-        return read(name, input, await claimHistory(ctx.agentDb, input.claim_id));
+        return read(ctx, name, input, await claimHistory(ctx.agentDb, input.claim_id));
       case "open_questions":
-        return read(name, input, await openQuestions(ctx.agentDb, input.limit ?? 10));
+        return read(ctx, name, input, await openQuestions(ctx.agentDb, input.limit ?? 10));
       case "cite":
         return ok(await ctx.cite(input));
       case "save_memories": {

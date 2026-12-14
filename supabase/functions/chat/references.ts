@@ -6,6 +6,8 @@
 // be the exact memory the user attached), so nothing is inferred from keyword overlap and no
 // neighbours sneak in. Pure functions; the database checks happen in the caller.
 
+import { type ReadKind, readIds } from "../_shared/memory.ts";
+
 export type Ids = { entities: string[]; claims: string[] };
 export type References = { entities: { id: string }[]; claims: { id: string; entity_id: string }[] };
 export type Action =
@@ -37,38 +39,13 @@ export function mergeIds(into: Ids, from: Ids): Ids {
   return into;
 }
 
-// The ids a tool result put in front of the model. Shapes are the memory engine's own.
-// deno-lint-ignore no-explicit-any
-export function candidatesFrom(tool: string, input: Record<string, unknown>, output: any): Ids {
-  const ids = emptyIds();
-  if (!output || typeof output !== "object") return ids;
-  switch (tool) {
-    case "search_memories":
-      for (const r of output.results ?? []) {
-        push(ids.claims, r?.claim_id);
-        push(ids.entities, r?.entity_id);
-      }
-      break;
-    case "get_entity":
-      push(ids.entities, output.entity?.id);
-      for (const c of output.claims ?? []) push(ids.claims, c?.id);
-      for (const c of output.tagged ?? []) push(ids.claims, c?.id);
-      for (const c of output.inbound ?? []) push(ids.claims, c?.id);
-      for (const e of output.children ?? []) push(ids.entities, e?.id);
-      for (const e of output.candidates ?? []) push(ids.entities, e?.id);
-      break;
-    case "memory_history":
-      push(ids.claims, input.claim_id);
-      for (const v of output.versions ?? []) push(ids.claims, v?.id);
-      break;
-    case "open_questions":
-      for (const q of output.questions ?? []) {
-        push(ids.claims, q?.claim_id);
-        push(ids.entities, q?.entity_id);
-      }
-      break;
-  }
-  return ids;
+// The ids a tool result put in front of the model.
+const READ_KIND: Record<string, ReadKind> = {
+  search_memories: "search", get_entity: "entity", memory_history: "history", open_questions: "questions",
+};
+export function candidatesFrom(tool: string, input: Record<string, unknown>, output: unknown): Ids {
+  const kind = READ_KIND[tool];
+  return kind ? readIds(kind, input, output) : emptyIds();
 }
 
 // What the model asked to cite, cut down to candidates, deduplicated, in its order.

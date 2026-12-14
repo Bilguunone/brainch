@@ -72,7 +72,7 @@ right away instead of waiting in the Inbox.
 
 | Call | Use |
 | --- | --- |
-| `get_settings()` | `{ "auto_add": false }` for the You screen toggle. |
+| `get_settings()` | `{ "auto_add": false, "off_limits": ["Health"] }` for the You screen. |
 | `set_auto_add(p_on boolean)` | Turns it on or off; returns the settings. Agents can't call either. |
 | `auto_added(p_since timestamptz = start of today UTC, p_limit int = 100)` | The "N added today" line: `{ since, count, items[] }`. |
 
@@ -92,6 +92,47 @@ What still holds when it's on:
 
 `propose` returns `routed`: `landed`, `inbox` or `mixed`. Every auto-landed claim has an `accept`
 event with the agent as actor and client `auto-add`.
+
+## Pins and your own topic summary
+
+| Call | Use |
+| --- | --- |
+| `set_pinned(p_entity uuid, p_pinned boolean)` | Pins or unpins a topic. Returns `{ id, pinned, pinned_at }`. |
+| `set_topic_brief(p_entity uuid, p_brief text)` | Saves the summary you wrote (`entities.pinned_brief`, 4,000 characters at most). Empty or null clears it. Returns `{ id, pinned_brief, updated_at }`. |
+
+Read them off `entities`: add `pinned_at` to the `select` (null = not pinned). Both calls are
+yours only: agents and the chat can't pin or write summaries. Connectors read `pinned_brief`
+through `get_entity` on Shared topics, so it's the paragraph they see first.
+
+## Off-limits topics
+
+| Call | Use |
+| --- | --- |
+| `set_off_limits(p_topics text[])` | Replaces the whole list. Trimmed, duplicates (any case) dropped, at most 100 topics of 80 characters. Returns the settings. |
+
+The list comes back in `get_settings().off_limits`. It replaces the device-only list: on first
+launch after updating, send the local list once with `set_off_limits`, then read it from the server.
+
+What it blocks: any memory an agent (a connector or the chat) tries to save whose text, topic,
+linked topic, project or predicate label has a word starting with an off-limits topic ("health"
+catches "healthcare"). The words health, medical, money, finances, sex and intimate also catch
+memories classed health, financial or intimate. A hit fails the whole save, and the agent gets
+`off_limits: the user marked "Health" off-limits…`. Retractions aren't blocked, and nothing stops
+you saving a memory yourself. Memories already saved stay; it doesn't hide them from reads.
+
+## Read log
+
+Every read a connector or the chat makes (search, get_entity, history, open_questions) is logged
+with the memories it returned. Kept 180 days. Your own reads aren't logged. Agents can't read it.
+
+| Call | Use |
+| --- | --- |
+| `connector_reads()` | One row per reader, newest first: `{ actor, client_id, name, last_read_at, reads_7d, reads_total }`. Match `client_id` to the OAuth grant's `client.id` for "last read 2h ago". The chat's row has `client_id: null` and `name: "Brainch chat"`. |
+| `memory_reads(p_claim uuid)` or `memory_reads(p_entity uuid)` | Who read one memory, or anything in one topic: `[{ actor, name, count, last_read_at }]`, most reads first. Pass exactly one. |
+
+A connector's log only names memories it could see, so a Private memory never shows as read by
+Claude or ChatGPT. Reads made straight against the REST API with a connector's token (not through
+the MCP server) aren't logged.
 
 ## Embeddings
 

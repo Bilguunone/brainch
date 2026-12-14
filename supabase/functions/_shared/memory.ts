@@ -130,6 +130,61 @@ export async function openQuestions(db: Db, limit: unknown = 10) {
   return { questions: data };
 }
 
+// ---------------------------------------------------------------------------
+// Read log: which memories a read put in front of an agent
+// ---------------------------------------------------------------------------
+
+export type ReadKind = "search" | "entity" | "history" | "questions";
+export type ReadIds = { entities: string[]; claims: string[] };
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function pushId(list: string[], v: unknown) {
+  if (typeof v === "string" && UUID_RE.test(v) && !list.includes(v.toLowerCase())) list.push(v.toLowerCase());
+}
+
+// The claim and entity ids a read returned. Shapes are the memory engine's own.
+// deno-lint-ignore no-explicit-any
+export function readIds(kind: ReadKind, input: Record<string, unknown>, output: any): ReadIds {
+  const ids: ReadIds = { entities: [], claims: [] };
+  if (!output || typeof output !== "object") return ids;
+  switch (kind) {
+    case "search":
+      for (const r of output.results ?? []) {
+        pushId(ids.claims, r?.claim_id);
+        pushId(ids.entities, r?.entity_id);
+      }
+      break;
+    case "entity":
+      pushId(ids.entities, output.entity?.id);
+      for (const c of output.claims ?? []) pushId(ids.claims, c?.id);
+      for (const c of output.tagged ?? []) pushId(ids.claims, c?.id);
+      for (const c of output.inbound ?? []) pushId(ids.claims, c?.id);
+      for (const e of output.children ?? []) pushId(ids.entities, e?.id);
+      for (const e of output.candidates ?? []) pushId(ids.entities, e?.id);
+      break;
+    case "history":
+      pushId(ids.claims, input.claim_id);
+      for (const v of output.versions ?? []) pushId(ids.claims, v?.id);
+      break;
+    case "questions":
+      for (const q of output.questions ?? []) {
+        pushId(ids.claims, q?.claim_id);
+        pushId(ids.entities, q?.entity_id);
+      }
+      break;
+  }
+  return ids;
+}
+
+// Logs one agent read for the app's "last read by" lines. Never fails the read it describes, and
+// runs after the response when the runtime allows it.
+export function logRead(db: Db, tool: string, ids: ReadIds): void {
+  if (!ids.claims.length && !ids.entities.length) return;
+  const p = Promise.resolve(db.rpc("log_read", { p_tool: tool, p_claim_ids: ids.claims, p_entity_ids: ids.entities }))
+    .then(() => {}, () => {});
+  (globalThis as any).EdgeRuntime?.waitUntil?.(p);
+}
+
 export type ProposeOutcome =
   | { ok: true; result: Json & { routed?: string; claims?: Json[] }; note: string }
   | { ok: false; message: string };

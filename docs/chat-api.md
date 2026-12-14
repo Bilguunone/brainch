@@ -4,10 +4,13 @@ The in-app chat talks to an agent that answers from the user's memories and save
 One endpoint sends a message and streams the reply. Everything else (listing, reading, renaming
 and deleting conversations) is plain table access with the user's session.
 
-The agent follows the same rules as Claude or ChatGPT over MCP:
+The agent follows the same write rules as Claude or ChatGPT over MCP, but reads more:
 
-* It reads **Shared** memories only. Private ones (private, health, financial, intimate) stay
-  hidden unless the user attaches one.
+* It reads **all** of the user's memories, Private ones (private, health, financial, intimate)
+  included, because it's the user's own app. Connectors over MCP still read Shared only. Those
+  memories are sent to the model to answer, like any other context.
+* It can't save about **off-limits** topics (see app-api.md). A blocked save fails as a tool error
+  and the agent says it wasn't saved.
 * What it saves waits in the **Inbox**, unless Auto-add is on. Deletes always wait.
 * The Inbox and history show it as **Brainch chat** (`actor` `agent:brainch-chat`).
 
@@ -42,7 +45,7 @@ chose to send the whole thing; then the model reads `text` instead of the summar
 | `type` | Fields | Notes |
 |---|---|---|
 | `memory` | `id` (claim id) | @-mention of one memory. Works for Private ones too, since the user picked it. |
-| `topic` | `id` (entity id) | @-mention of a person, project or thing. Brings its brief, Shared facts only. A Private topic returns `attachment_not_found`. |
+| `topic` | `id` (entity id) | @-mention of a person, project or thing. Brings its brief, Private facts included. |
 | `source` | `id` (source id) | A recent source chip (something captured or imported earlier). Keeps its own sensitivity. |
 | `link` | `url`, `summary`, `title?`, `text?`, `private?` | `url` must be http(s). |
 | `file` | `summary`, `title?`, `text?`, `private?` | |
@@ -92,12 +95,11 @@ The model reports what it used through a tool. The server keeps an id only when:
 * this conversation actually showed it to the model: a lookup returned it, or the user attached it.
   A search hit alone isn't a citation: the model must name it. Nothing is inferred from matching
   words, and neighbours of a cited memory aren't added.
-* the chat agent may read it now: a current Shared memory, or the exact Private memory the user
-  attached in this conversation. A cited memory's topic is added to `entities` only when the topic
-  is Shared and not merged away.
+* it's still current (active or waiting in the Inbox). A cited memory's topic is added to
+  `entities` when it isn't merged away.
 
 The final list is saved with the reply. Each read of history, and each replay, checks every id
-again and drops the ones that no longer pass (retired, made Private, merged, attachment removed).
+again and drops the ones that no longer pass (retired or merged).
 The ids are your graph's own claim and entity ids; resolve them locally. The server knows nothing
 about layout.
 
@@ -133,7 +135,7 @@ Plain JSON `{ "error": { "code", "message" } }`:
 | 409 | `request_id_conflict` | This `request_id` was used in another conversation. Make a new one. |
 | 409 | `not_latest` | `regenerate` (or a resumed request) isn't the conversation's latest user message. |
 | 409 | `conversation_full` | 400 messages. Start a new conversation. |
-| 422 | `attachment_not_found` | A mentioned memory, topic or source is gone or Private. |
+| 422 | `attachment_not_found` | A mentioned memory, topic or source is gone. |
 | 429 | `rate_limited` | 10 messages a minute, 300 a day per user. |
 | 503 | `not_configured` | The server has no Anthropic API key yet. |
 
@@ -171,7 +173,9 @@ How the app recovers:
 When the agent offers to save something ("Should I save 'Ash is my partner'?") and the user says
 yes, the agent saves from a `confirmation` source: its previous reply plus the user's answer. The
 memory quotes the exact words the user agreed to, and the Inbox shows the source as
-"Confirmed in chat". It can be no less private than the strictest attachment in the conversation.
+"Confirmed in chat". It can be no less private than the strictest attachment in the conversation
+or the strictest memory the agent looked up in it, so a reply built on a Private memory can't be
+saved as Shared.
 The agent is told to treat guesses as guesses (confidence `inferred`, and to ask before saving
 one), and that romantic and family relationships are Private unless the user says otherwise.
 
@@ -187,15 +191,15 @@ end.
 
 ## Private attachments
 
-* Attaching a Private memory lets the agent read and cite **that memory only**. Its topic and the
-  memories next to it stay hidden.
-* The attachment stays in that conversation, so later turns can still use and cite it. Another
-  conversation gets nothing from it.
+* The agent reads Private memories anyway, so attaching one mainly points it at that memory. A
+  memory saved from a Private attachment (or a topic whose brief shows Private memories) lands at
+  least that private.
+* The attachment stays in that conversation, so later turns can still use it.
 * Taking it back scrubs it. When the user deletes the attachment
   (`from("chat_attachments").delete().eq("id", attachmentId)`), or retires the memory it points to,
   the server clears its stored copy, replaces its block in the model's transcript with a "removed"
   marker, and marks it `removed: true` in that message's `attachments`. References to it drop out
-  of history right away, and later turns can't read, cite or save from it. This works for every
+  of history right away, and later turns can't read or save from the attachment. This works for every
   attachment type, Shared or Private.
 * What it doesn't undo: words the model already wrote in its own replies, and memories already
   saved from the attachment (those are ordinary memories; retire them like any other).

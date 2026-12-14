@@ -129,7 +129,7 @@ begin
     'off_limits', to_jsonb(coalesce((select off_limits from user_settings where owner_id = auth.uid()), '{}')));
 end $$;
 
--- Replaces the whole list. Trimmed, deduplicated ignoring case, order kept.
+-- Replaces the whole list. Trimmed, deduplicated ignoring case (first spelling wins), order kept.
 create or replace function public.set_off_limits(p_topics text[]) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare v_clean text[];
@@ -137,7 +137,7 @@ begin
   if auth.uid() is null then raise exception 'not authenticated'; end if;
   if public.caller_is_agent() then raise exception 'agents cannot change settings'; end if;
   select coalesce(array_agg(t order by first), '{}') into v_clean
-    from (select min(trim(x)) as t, min(ord) as first
+    from (select (array_agg(trim(x) order by ord))[1] as t, min(ord) as first
             from unnest(coalesce(p_topics, '{}')) with ordinality u(x, ord)
            where trim(x) <> ''
            group by lower(trim(x))) d;

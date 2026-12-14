@@ -16,10 +16,10 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { AuthError, isAuthError, type Json, predicates, takeLimits } from "../_shared/memory.ts";
 import {
   type AppAttachment, attachmentBlock, InputError, LIMITS, parseAttachments, type ResolvedAttachment, resolveAppSupplied,
-  resolveMemory, resolveSource, resolveTopic, type Sensitivity,
+  resolveMemory, resolveSource, resolveTopic, type Sensitivity, stricter,
 } from "./attachments.ts";
 import {
-  answerText, chatTools, echoContent, historyMessages, sealTurn, SYSTEM_PROMPT, toolLabel, userContent,
+  answerText, chatTools, confirmationBody, echoContent, historyMessages, sealTurn, SYSTEM_PROMPT, toolLabel, userContent,
 } from "./prompt.ts";
 import {
   type Action, addCitations, buildActions, candidatesFrom, emptyIds, emptyRefs, type Ids, memoriesEvent, mergeIds,
@@ -44,6 +44,8 @@ const EFFORT = (Deno.env.get("BRAINCH_CHAT_EFFORT") ?? "low") as "low" | "medium
 const MAX_STEPS = 8; // model calls per turn (each tool round is one)
 const MAX_HISTORY_ROWS = 400; // then the app starts a new conversation
 const TURN_LOCK_S = 180;
+const TURN_DEADLINE_MS = 140_000; // the free plan ends a function at 150 s; stop and save before that
+const STOP_POLL_MS = 1_000;
 const LIMITS_PER_USER: [string, number, number][] = [["chat", 10, 60], ["chat:day", 300, 86_400]];
 // Server-side refusal fallback ("default" routes by refusal category). Only some models take it.
 const FALLBACKS = /^claude-(opus-5|fable-5|sonnet-5-5)/.test(MODEL);
@@ -150,7 +152,14 @@ async function lookupRequest(userDb: Db, req: ChatRequest): Promise<Seen> {
   return { kind: "none" };
 }
 
+// Keeps the isolate alive after the client goes away, so a dropped connection doesn't end the reply.
+function keepAlive(p: Promise<unknown>) {
+  // deno-lint-ignore no-explicit-any
+  (globalThis as any).EdgeRuntime?.waitUntil?.(p);
+}
+
 Deno.serve(async (req) => {
+  const requestStart = Date.now();
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
   if (req.method !== "POST") return fail(405, "method_not_allowed", "POST only");
 
@@ -267,6 +276,7 @@ Deno.serve(async (req) => {
     return fail(409, "busy", "Still answering the last message in this conversation");
   }
   const release = () => userDb.rpc("chat_release_turn", { p_conversation: c.id }).then(() => {}, () => {});
+  await userDb.from("chat_conversations").update({ stop_requested_at: null }).eq("id", c.id); // a Stop from before this turn
   const bail = async (res: Response) => {
     await release();
     return res;
@@ -343,12 +353,22 @@ Deno.serve(async (req) => {
   for (const r of historyRows) mergeIds(candidates, r.retrieved ?? emptyIds());
   mergeIds(candidates, attachmentCandidates);
 
-  // What save_memories may quote: this message, or any attachment in this conversation.
+  // What save_memories may quote: this message; the previous reply plus this message, when the
+  // user said yes to something the assistant proposed; or any attachment still in this conversation.
+  const previousReply = historyRows.filter((r) => r.role === "assistant" && r.text.trim()).at(-1)?.text ?? "";
   const sourceFor = async (from: string): Promise<SourceText | null> => {
     if (from === "message") return message ? { body: message, title: null, kind: "chat", floor: "normal" } : null;
+    if (from === "confirmation") {
+      if (!message || !previousReply) return null;
+      // The reply may have drawn on a Private attachment, so the strictest attachment sets the floor.
+      const { data: atts } = await adminDb.from("chat_attachments").select("sensitivity")
+        .eq("conversation_id", c.id).eq("owner_id", c.owner_id).is("revoked_at", null);
+      const floor = (atts ?? []).reduce((f: Sensitivity, a: { sensitivity: Sensitivity }) => stricter(f, a.sensitivity), "normal" as Sensitivity);
+      return { body: confirmationBody(previousReply, message), title: "Confirmed in chat", kind: "chat", floor };
+    }
     if (!isUuid(from)) return null;
     const { data } = await adminDb.from("chat_attachments").select("type,title,body,sensitivity")
-      .eq("id", from).eq("conversation_id", c.id).eq("owner_id", c.owner_id).maybeSingle();
+      .eq("id", from).eq("conversation_id", c.id).eq("owner_id", c.owner_id).is("revoked_at", null).maybeSingle();
     if (!data) return null;
     const kind = ({ link: "url", file: "file", photo: "file", connector: "import" } as Record<string, string>)[data.type] ?? "chat";
     return { body: data.body, title: data.title, kind, floor: data.sensitivity as Sensitivity };
@@ -363,22 +383,47 @@ Deno.serve(async (req) => {
 
   const history = historyMessages(historyRows);
   const anthropic = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
+  // Only an explicit Stop (chat_stop) or the deadline ends a reply. A dropped connection just stops
+  // the events; the reply still finishes and is stored, and the app gets it back by request id.
   const abort = new AbortController();
-  req.signal.addEventListener("abort", () => abort.abort());
+  let stopReason: "stop" | "deadline" | null = null;
 
   // ----- the turn, streamed --------------------------------------------------
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let open = true;
+  const enc = new TextEncoder();
+  const send = (name: string, data: unknown) => {
+    if (!open || !controller) return;
+    try {
+      controller.enqueue(enc.encode(sseText(name, data)));
+    } catch {
+      open = false;
+    }
+  };
   const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      let open = true;
-      const enc = new TextEncoder();
-      const send = (name: string, data: unknown) => {
-        if (!open) return;
-        try {
-          controller.enqueue(enc.encode(sseText(name, data)));
-        } catch {
-          open = false;
-        }
-      };
+    start(c) {
+      controller = c;
+    },
+    cancel() {
+      open = false; // the client left; the turn carries on
+    },
+  });
+
+  const turnDone = (async () => {
+    {
+      const poll = setInterval(() => {
+        userDb.from("chat_conversations").select("stop_requested_at").eq("id", c.id).maybeSingle()
+          .then(({ data }: { data: { stop_requested_at: string | null } | null }) => {
+            if (data?.stop_requested_at && !abort.signal.aborted) {
+              stopReason = "stop";
+              abort.abort();
+            }
+          }, () => {});
+      }, STOP_POLL_MS);
+      const deadline = setTimeout(() => {
+        stopReason = "deadline";
+        abort.abort();
+      }, Math.max(TURN_DEADLINE_MS - (Date.now() - requestStart), 1_000));
 
       const turn: MessageParam[] = [];
       const toolLog: { id: string; name: string; label: string; ok: boolean }[] = [];
@@ -439,6 +484,7 @@ Deno.serve(async (req) => {
 
       try {
         for (let step = 0; step < MAX_STEPS; step++) {
+          if (abort.signal.aborted) throw new Error("stopped");
           let partial = "";
           const s = anthropic.beta.messages.stream({
             model: MODEL,
@@ -516,6 +562,7 @@ Deno.serve(async (req) => {
       } catch (e) {
         if (abort.signal.aborted) {
           status = "stopped";
+          if (stopReason === "deadline") errorOut = { code: "timeout", message: ERROR_MESSAGES.timeout };
         } else if (e instanceof AuthError) {
           status = "error";
           errorOut = { code: "unauthorized", message: ERROR_MESSAGES.unauthorized };
@@ -533,6 +580,8 @@ Deno.serve(async (req) => {
         }
       }
 
+      clearInterval(poll);
+      clearTimeout(deadline);
       const actions: Action[] = buildActions(openTopics, refs, names, pendingCount(memories as ReturnType<typeof memoriesEvent>[]));
       sealTurn(turn);
       // Always stored, even empty: a retry with the same request id then replays it instead of
@@ -564,14 +613,12 @@ Deno.serve(async (req) => {
       send("done", { assistant_message_id: assistantId, status, usage });
       if (open) {
         try {
-          controller.close();
+          (controller as ReadableStreamDefaultController<Uint8Array> | null)?.close();
         } catch { /* client already gone */ }
       }
-    },
-    cancel() {
-      abort.abort();
-    },
-  });
+    }
+  })();
+  keepAlive(turnDone);
 
   return new Response(stream, { headers: SSE_HEADERS });
 });

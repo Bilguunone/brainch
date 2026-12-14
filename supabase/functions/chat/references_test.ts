@@ -133,7 +133,7 @@ async function fixture(name: string) {
   return parseSse(await Deno.readTextFile(new URL(name, FIX)));
 }
 
-for (const name of ["cited.sse", "uncited.sse", "mixed_writes.sse", "private_attachment.sse", "stopped.sse", "legacy.sse", "regenerate.sse", "regenerate_failed.sse", "replay.sse"]) {
+for (const name of ["cited.sse", "uncited.sse", "mixed_writes.sse", "private_attachment.sse", "stopped.sse", "legacy.sse", "regenerate.sse", "regenerate_failed.sse", "replay.sse", "timeout.sse"]) {
   Deno.test(`fixture ${name} follows the contract`, async () => {
     const events = await fixture(name);
     assertEquals(events[0][0], "start");
@@ -201,4 +201,26 @@ Deno.test("fixture details: legacy, private attachment, regenerate", async () =>
   const mem = mixed.find(([n]) => n === "memories")![1] as { routed: string; claims: { op: string; status: string }[] };
   assertEquals(mem.routed, "mixed");
   assert(mem.claims.filter((c) => c.op === "retract").every((c) => c.status === "pending"), "deletions wait for review");
+});
+
+// ----- confirmations ----------------------------------------------------------
+
+import { confirmationBody, SYSTEM_PROMPT } from "./prompt.ts";
+import { ERROR_MESSAGES } from "./replay.ts";
+
+Deno.test("a yes to a proposed memory has quotable words", () => {
+  const reply = `Your memories point to Ash. Should I save "Ash is my partner" as a memory?`;
+  const body = confirmationBody(reply, "Yeah do that");
+  assert(body.includes("Ash is my partner"), "the proposal can be quoted verbatim");
+  assert(body.endsWith("The user replied: Yeah do that"));
+  assert(body.indexOf("Brainch said:") < body.indexOf("The user replied:"));
+  const long = confirmationBody("x".repeat(9000) + " save \"Ash is my partner\"?", "yes");
+  assert(long.includes("Ash is my partner"), "a long reply keeps its end, where the proposal is");
+});
+
+Deno.test("prompt: confirmations, guesses, relationships and removed attachments", () => {
+  for (const s of ['"confirmation"', "guess", "personal relationships are private", 'removed="true"']) {
+    assert(SYSTEM_PROMPT.includes(s), s);
+  }
+  assert(ERROR_MESSAGES.timeout);
 });

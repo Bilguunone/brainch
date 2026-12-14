@@ -549,7 +549,7 @@ Deno.serve(async (req) => {
             const quiet = call.name === "cite"; // bookkeeping, not something to show
             if (!quiet) send("tool", { id: call.id, name: call.name, label, state: "running" });
             const out = await runTool({
-              agentDb, source: sourceFor, cite,
+              agentDb, adminDb, source: sourceFor, cite,
               savesBlocked: savesBlockedNote(alreadyWrote.length), // earlier attempts only
             }, call.name, args);
             if (!quiet) {

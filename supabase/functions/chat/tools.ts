@@ -5,6 +5,8 @@
 import {
   AuthError, claimHistory, getEntity, type Json, logRead, openQuestions, proposeMemories, searchMemories,
 } from "../_shared/memory.ts";
+import { enrichLater } from "../_shared/enrich.ts";
+import { resume, whatChanged } from "../_shared/projects.ts";
 import { isSensitivity, type Sensitivity, stricter } from "./attachments.ts";
 import { CHAT_CLIENT } from "./prompt.ts";
 import { candidatesFrom, type Ids } from "./references.ts";
@@ -22,6 +24,8 @@ export type ToolContext = {
   cite: (input: Record<string, unknown>) => Promise<string>;
   // Set on a regenerated reply whose earlier attempt already proposed memories: no second write.
   savesBlocked?: string | null;
+  // Service role, only to write derived "affects" tags on memories this turn saved.
+  adminDb?: Db;
 };
 
 export type ToolOutcome = { content: string; isError: boolean; memories?: Json; candidates?: Ids };
@@ -70,6 +74,10 @@ export async function runTool(ctx: ToolContext, name: string, input: Record<stri
         return read(ctx, name, input, await claimHistory(ctx.agentDb, input.claim_id));
       case "open_questions":
         return read(ctx, name, input, await openQuestions(ctx.agentDb, input.limit ?? 10));
+      case "what_changed":
+        return read(ctx, name, input, await whatChanged(ctx.agentDb, input));
+      case "project_status":
+        return read(ctx, name, input, await resume(ctx.agentDb, input));
       case "cite":
         return ok(await ctx.cite(input));
       case "save_memories": {
@@ -83,6 +91,7 @@ export async function runTool(ctx: ToolContext, name: string, input: Record<stri
         if (typeof source === "string") return fail(source);
         const out = await proposeMemories(ctx.agentDb, source, input.ops, CHAT_CLIENT);
         if (!out.ok) return fail(`Rejected, nothing was saved: ${out.message}`);
+        enrichLater(ctx.agentDb, ctx.adminDb, out.claimIds);
         return { ...ok({ ...out.result, note: out.note }), memories: out.result };
       }
       default:

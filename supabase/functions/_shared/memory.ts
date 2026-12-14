@@ -82,24 +82,67 @@ export function describePredicates(rows: Predicate[]): string {
 // Operations
 // ---------------------------------------------------------------------------
 
-export async function searchMemories(db: Db, args: { query: string; project?: unknown; limit?: unknown }) {
-  const query = String(args.query ?? "").trim();
-  if (!query) throw new Error("query is required");
-  const vec = await withBudget(embed(query), EMBED_BUDGET_MS);
-  const { data, error } = await db.rpc("search_claims", {
-    p_query: query,
-    p_embedding: vec,
-    p_project: args.project ?? null,
-    p_limit: Math.min(Math.max(Number(args.limit ?? 10) || 10, 1), 50),
-  });
-  if (error) {
-    if (isAuthError(error)) throw new AuthError();
-    throw error;
+const UUID_ONLY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const MAX_QUERIES = 6;
+
+// A project scope given as an id or a name. A name that matches nothing (or several) scopes nothing.
+export async function projectId(db: Db, ref: unknown): Promise<string | null> {
+  if (typeof ref !== "string" || !ref.trim()) return null;
+  if (UUID_ONLY.test(ref.trim())) return ref.trim();
+  const { data } = await db.rpc("find_project", { p_project: ref.trim(), p_repo: null, p_folder: null });
+  return data?.[0]?.project_id ?? null;
+}
+
+// The query plus up to five more phrasings or hypotheses, deduplicated.
+export function queryList(query: unknown, queries: unknown): string[] {
+  const all = [query, ...(Array.isArray(queries) ? queries : [])]
+    .filter((q): q is string => typeof q === "string" && !!q.trim()).map((q) => q.trim().slice(0, 300));
+  return [...new Set(all)].slice(0, MAX_QUERIES);
+}
+
+// Reciprocal-rank fusion over several result lists, keyed by claim id.
+// deno-lint-ignore no-explicit-any
+export function fuseResults(lists: any[][], limit: number): any[] {
+  // deno-lint-ignore no-explicit-any
+  const byId = new Map<string, { row: any; score: number; hits: number }>();
+  for (const list of lists) {
+    list.forEach((row, rank) => {
+      const hit = byId.get(row.claim_id) ?? { row, score: 0, hits: 0 };
+      hit.score += 1 / (60 + rank + 1);
+      hit.hits += 1;
+      byId.set(row.claim_id, hit);
+    });
   }
+  return [...byId.values()].sort((a, b) => b.score - a.score).slice(0, limit)
+    .map(({ row, score, hits }) => ({ ...row, score: Number(score.toFixed(5)), ...(lists.length > 1 ? { matched_queries: hits } : {}) }));
+}
+
+// One search, or several at once ("queries": hypotheses for a why-question), fused into one ranking.
+export async function searchMemories(db: Db, args: { query: string; queries?: unknown; project?: unknown; limit?: unknown }) {
+  const list = queryList(args.query, args.queries);
+  if (!list.length) throw new Error("query is required");
+  const limit = Math.min(Math.max(Number(args.limit ?? 10) || 10, 1), 50);
+  const project = await projectId(db, args.project);
+  if (args.project && !project) throw new Error(`project "${String(args.project)}" not found`);
+  const vectors = await Promise.all(list.map((q) => withBudget(embed(q), EMBED_BUDGET_MS)));
+  const lists = await Promise.all(list.map(async (q, i) => {
+    const { data, error } = await db.rpc("search_claims", {
+      p_query: q, p_embedding: vectors[i], p_project: project, p_limit: list.length > 1 ? Math.min(limit, 20) : limit,
+    });
+    if (error) {
+      if (isAuthError(error)) throw new AuthError();
+      throw error;
+    }
+    return data ?? [];
+  }));
   // Fill up to 25 missing embeddings per search, after the response if the runtime allows it.
   const backfill = backfillEmbeddings(db, 25, BACKFILL_BUDGET_MS).catch(() => 0);
   (globalThis as any).EdgeRuntime?.waitUntil?.(backfill);
-  return { semantic: vec !== null, results: data };
+  return {
+    semantic: vectors.some((v) => v !== null),
+    ...(list.length > 1 ? { queries: list } : {}),
+    results: fuseResults(lists, limit),
+  };
 }
 
 export async function getEntity(db: Db, ref: unknown, depth: unknown = "brief") {
@@ -134,7 +177,7 @@ export async function openQuestions(db: Db, limit: unknown = 10) {
 // Read log: which memories a read put in front of an agent
 // ---------------------------------------------------------------------------
 
-export type ReadKind = "search" | "entity" | "history" | "questions";
+export type ReadKind = "search" | "entity" | "history" | "questions" | "changes" | "project";
 export type ReadIds = { entities: string[]; claims: string[] };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -166,6 +209,21 @@ export function readIds(kind: ReadKind, input: Record<string, unknown>, output: 
       pushId(ids.claims, input.claim_id);
       for (const v of output.versions ?? []) pushId(ids.claims, v?.id);
       break;
+    case "changes":
+      for (const c of output.changes ?? []) pushId(ids.claims, c?.claim_id);
+      break;
+    case "project": {
+      const board = output.board ?? output;
+      pushId(ids.entities, board?.project?.id);
+      for (const k of ["decided", "hypotheses", "open", "next", "not_now", "context"]) {
+        for (const c of board?.[k] ?? []) pushId(ids.claims, c?.id);
+      }
+      for (const r of output.related ?? []) {
+        pushId(ids.claims, r?.claim_id);
+        pushId(ids.entities, r?.entity_id);
+      }
+      break;
+    }
     case "questions":
       for (const q of output.questions ?? []) {
         pushId(ids.claims, q?.claim_id);
@@ -186,8 +244,26 @@ export function logRead(db: Db, tool: string, ids: ReadIds): void {
 }
 
 export type ProposeOutcome =
-  | { ok: true; result: Json & { routed?: string; claims?: Json[] }; note: string }
+  | { ok: true; result: Json & { routed?: string; claims?: Json[] }; note: string; claimIds: string[] }
   | { ok: false; message: string };
+
+const GUARDED = ["decided", "hypothesis", "open_question", "next_step"];
+
+// Not-now guard: a project item that looks like something the user already cut comes back with that
+// earlier decision and its reason, so the agent can say so instead of quietly re-proposing it.
+async function notNowWarnings(db: Db, claims: Json[], vectors: Map<string, string | null>): Promise<Json[]> {
+  const items = claims.filter((c) => GUARDED.includes(String(c.predicate))).slice(0, 5);
+  if (!items.length) return [];
+  const { data: rows } = await db.from("claims").select("id,entity_id,text").in("id", items.map((c) => c.id));
+  const out: Json[] = [];
+  for (const r of (rows ?? []) as { id: string; entity_id: string; text: string }[]) {
+    const { data } = await db.rpc("not_now_matches", {
+      p_project: r.entity_id, p_text: r.text, p_embedding: vectors.get(r.text) ?? null, p_limit: 2,
+    });
+    if (data?.length) out.push({ claim_id: r.id, text: r.text, earlier_not_now: data });
+  }
+  return out;
+}
 
 // Validation failures come back as { ok: false } so the model can fix its proposal and retry.
 export async function proposeMemories(db: Db, source: unknown, ops: unknown, client: string): Promise<ProposeOutcome> {
@@ -206,7 +282,15 @@ export async function proposeMemories(db: Db, source: unknown, ops: unknown, cli
   const note = routed === "landed" ? "Saved to the user's Brainch memory (Auto-add is on)."
     : routed === "mixed" ? "Partly saved (Auto-add is on); claims with status pending wait in the user's Inbox."
     : "Waiting in the user's Brainch Inbox until they keep it.";
-  return { ok: true, result: data, note };
+  const claims = ((data as { claims?: Json[] })?.claims ?? []) as Json[];
+  const byText = new Map<string, string | null>();
+  list.forEach((o, i) => typeof o.text === "string" && byText.set(o.text.trim(), vectors[i]));
+  const warnings = await notNowWarnings(db, claims, byText).catch(() => []);
+  const result = warnings.length
+    ? { ...data, not_now_warnings: warnings,
+        not_now_note: "These look like things the user already put under Not now. Tell them, with the earlier reason, and ask before going further." }
+    : data;
+  return { ok: true, result, note, claimIds: claims.map((c) => String(c.id)) };
 }
 
 // ---------------------------------------------------------------------------

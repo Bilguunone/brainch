@@ -42,6 +42,7 @@ export function mergeIds(into: Ids, from: Ids): Ids {
 // The ids a tool result put in front of the model.
 const READ_KIND: Record<string, ReadKind> = {
   search_memories: "search", get_entity: "entity", memory_history: "history", open_questions: "questions",
+  what_changed: "changes", project_status: "project",
 };
 export function candidatesFrom(tool: string, input: Record<string, unknown>, output: unknown): Ids {
   const kind = READ_KIND[tool];

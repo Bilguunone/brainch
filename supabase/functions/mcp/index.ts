@@ -341,6 +341,35 @@ async function predicateKeys(db: any): Promise<string[]> {
   return predicateCache.rows.map((r) => r.key);
 }
 
+// Per-user limits, counted in the database so every worker shares them. Generous for a person
+// and their agents, tight enough that a runaway loop or a leaked token can't hammer the engine.
+const LIMITS: Record<string, [number, number]> = { // bucket: [max calls, window seconds]
+  "mcp": [120, 60],
+  "mcp:propose": [30, 60],
+  "mcp:day": [3000, 86_400],
+  "backfill": [30, 60],
+};
+
+// Returns a message when the caller is over a limit, null when the call may go ahead.
+// deno-lint-ignore no-explicit-any
+async function overLimit(db: any, tool: string | null): Promise<string | null> {
+  const buckets = tool === null ? ["backfill"] : ["mcp", "mcp:day", ...(tool === "propose" ? ["mcp:propose"] : [])];
+  for (const b of buckets) {
+    const [max, windowS] = LIMITS[b];
+    const { data, error } = await db.rpc("rate_limit_take", { p_bucket: b, p_max: max, p_window_s: windowS });
+    if (error) {
+      if (isAuthError(error)) throw new AuthError();
+      continue; // never lock the user out because the limiter itself failed
+    }
+    if (data === false) {
+      return windowS >= 86_400
+        ? "Rate limit: too many Brainch calls today. Try again tomorrow."
+        : `Rate limit: too many Brainch calls in the last minute. Wait a minute and try again.`;
+    }
+  }
+  return null;
+}
+
 // deno-lint-ignore no-explicit-any
 async function handle(db: any, msg: Json) {
   const id = msg.id;
@@ -371,7 +400,10 @@ async function handle(db: any, msg: Json) {
     }
     case "tools/call": {
       try {
-        return rpcResult(id, await callTool(db, String(params.name), (params.arguments ?? {}) as Json));
+        const name = String(params.name);
+        const limited = await overLimit(db, name);
+        if (limited) return rpcResult(id, toolText(limited, true));
+        return rpcResult(id, await callTool(db, name, (params.arguments ?? {}) as Json));
       } catch (e) {
         if (e instanceof AuthError || isAuthError(e as { code?: string })) throw new AuthError();
         return rpcResult(id, toolText(`Error: ${(e as Error).message ?? String(e)}`, true));
@@ -413,6 +445,12 @@ Deno.serve(async (req) => {
       const n = Math.min(Math.max(Number(url.searchParams.get("n")) || 5, 1), 25);
       return json(await backfillAll(n));
     }
+    const limited = await overLimit(db, null).catch((e) => {
+      if (e instanceof AuthError) return "unauthorized";
+      return null;
+    });
+    if (limited === "unauthorized") return unauthorized();
+    if (limited) return json({ error: limited }, 429);
     const deadline = Date.now() + 20_000;
     let embedded = 0;
     while (Date.now() < deadline) {
@@ -435,6 +473,7 @@ Deno.serve(async (req) => {
 
   try {
     if (Array.isArray(body)) {
+      if (body.length > 20) return json(rpcError(null, -32600, "At most 20 messages per batch"), 400);
       const out = (await Promise.all(body.map((m) => handle(db, m as Json)))).filter((r) => r !== null);
       return out.length ? json(out) : new Response(null, { status: 202, headers: CORS });
     }

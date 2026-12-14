@@ -45,6 +45,26 @@ All return a JSON array with one `{ "id", "ok", "error"? }` per id, so one bad i
 After writing from the app, call `POST /functions/v1/mcp/backfill` with the user's token so new
 memories get embeddings for semantic search (it returns `{ embedded, remaining }`).
 
+## Accounts
+
+Anyone can sign up: email one-time code (`POST /auth/v1/otp` with `create_user: true`) or Sign in
+with Apple once that provider is switched on. A new account starts empty, with its "me" entity
+and default settings (Auto-add off) created by a trigger, so the first-run screen can call the
+normal read functions straight away.
+
+| Call | Use |
+| --- | --- |
+| `delete_account(p_confirm text)` | Delete everything. `p_confirm` must be exactly `delete everything`. Removes the auth user and, by cascade, every memory, source, event, setting and connected-app grant. Returns `{ deleted, memories, sources, entities }`. Irreversible. Agents can't call it. |
+
+After it returns, the session is dead: clear the Keychain and go back to sign-in without calling
+`/auth/v1/logout`.
+
+## Limits
+
+The MCP endpoint counts calls per user: 120 a minute, 30 `propose` calls a minute and 3,000 a day.
+Over a limit, the tool call returns an error the model can read ("Rate limit: …"). `/backfill`
+allows 30 calls a minute and returns 429 beyond that. JSON-RPC batches are capped at 20 messages.
+
 ## Auto-add
 
 An opt-in setting, off by default. When it's on, an agent's new and corrected memories are kept

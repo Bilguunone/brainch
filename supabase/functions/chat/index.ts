@@ -17,7 +17,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { AuthError, isAuthError, type Json, predicates, takeLimits } from "../_shared/memory.ts";
 import {
   type AppAttachment, attachmentBlock, InputError, LIMITS, parseAttachments, type ResolvedAttachment, resolveAppSupplied,
-  resolveMemory, resolveSource, resolveTopic, type Sensitivity, stricter,
+  resolveMemory, resolveSource, resolveTopic, type Sensitivity, stricter, strictestOf,
 } from "./attachments.ts";
 import {
   answerText, chatTools, confirmationBody, echoContent, historyMessages, sealTurn, SYSTEM_PROMPT, toolLabel, userContent,
@@ -78,6 +78,16 @@ function client(auth: string, agent: boolean) {
 }
 function adminClient() {
   return createClient(SUPABASE_URL, SERVICE_ROLE_KEY!, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+
+// The strictest sensitivity among what reads showed the model: the memories and topics they
+// returned, plus the status and goal facts printed into topic summary lines, which carry no claim
+// id of their own. Fails rather than guessing low, so a save can't come out less private.
+async function shownFloor(agentDb: Db, ids: Ids): Promise<Sensitivity> {
+  if (!ids.claims.length && !ids.entities.length) return "normal";
+  const { data, error } = await agentDb.rpc("shown_sensitivities", { p_claim_ids: ids.claims, p_entity_ids: ids.entities });
+  if (error) throw error;
+  return strictestOf(data);
 }
 
 function titleFrom(message: string, atts: ResolvedAttachment[]) {
@@ -235,12 +245,7 @@ Deno.serve(async (req) => {
         const { data, error } = await agentDb.rpc("get_entity", { p_ref: a.id, p_depth: "brief" });
         if (error || !data?.found) throw new InputError("attachment_not_found", "That topic is gone, so it can't be attached");
         const shown = candidatesFrom("get_entity", {}, data);
-        const [{ data: ents }, { data: cls }] = await Promise.all([
-          agentDb.from("entities").select("sensitivity").in("id", shown.entities.length ? shown.entities : [a.id]),
-          shown.claims.length ? agentDb.from("claims").select("sensitivity").in("id", shown.claims) : Promise.resolve({ data: [] }),
-        ]);
-        const sens = [...(ents ?? []), ...(cls ?? [])]
-          .reduce((f: Sensitivity, r: { sensitivity: Sensitivity }) => stricter(f, r.sensitivity), "normal" as Sensitivity);
+        const sens = await shownFloor(agentDb, { claims: shown.claims, entities: shown.entities.length ? shown.entities : [a.id] });
         resolved.push(resolveTopic(a.id, data, sens));
         mergeIds(attachmentCandidates, shown);
       } else if (a.type === "source") {
@@ -368,15 +373,14 @@ Deno.serve(async (req) => {
     if (from === "message") return message ? { body: message, title: null, kind: "chat", floor: "normal" } : null;
     if (from === "confirmation") {
       if (!message || !previousReply) return null;
-      // The reply may have drawn on a Private attachment or a Private memory it looked up, so the
-      // strictest of those sets the floor.
-      const { data: atts } = await adminDb.from("chat_attachments").select("sensitivity")
+      // The reply may have drawn on a Private attachment or on anything a lookup showed: a memory,
+      // a topic, or the status and goal facts printed into a topic's summary line, which come back
+      // with no claim id. The strictest of those sets the floor.
+      const { data: atts, error: attsError } = await adminDb.from("chat_attachments").select("sensitivity")
         .eq("conversation_id", c.id).eq("owner_id", c.owner_id).is("revoked_at", null);
-      const { data: read } = candidates.claims.length
-        ? await agentDb.from("claims").select("sensitivity").in("id", candidates.claims)
-        : { data: [] };
-      const floor = [...(atts ?? []), ...(read ?? [])]
-        .reduce((f: Sensitivity, a: { sensitivity: Sensitivity }) => stricter(f, a.sensitivity), "normal" as Sensitivity);
+      if (attsError) throw attsError;
+      const read = await shownFloor(agentDb, candidates);
+      const floor = stricter(strictestOf((atts ?? []).map((a: { sensitivity: string }) => a.sensitivity)), read);
       return { body: confirmationBody(previousReply, message), title: "Confirmed in chat", kind: "chat", floor };
     }
     if (!isUuid(from)) return null;

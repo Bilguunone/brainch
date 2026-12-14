@@ -3,7 +3,7 @@
 
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert@1";
 import {
-  attachmentBlock, InputError, parseAttachments, resolveAppSupplied, resolveMemory, resolveSource, stricter,
+  attachmentBlock, InputError, parseAttachments, resolveAppSupplied, resolveMemory, resolveSource, stricter, strictestOf,
 } from "./attachments.ts";
 import { answerText, echoContent, historyMessages, sealTurn, userContent } from "./prompt.ts";
 import { buildSource, runTool } from "./tools.ts";
@@ -64,6 +64,15 @@ Deno.test("sensitivity: the stricter tier wins, and unlike tiers of one rank go 
   assertEquals(stricter("health", "normal"), "health");
   assertEquals(stricter("health", "financial"), "intimate");
   assertEquals(stricter("private", "private"), "private");
+});
+
+Deno.test("sensitivity: the strictest of what reads showed sets the floor, and surprises count as intimate", () => {
+  assertEquals(strictestOf([]), "normal");
+  assertEquals(strictestOf(null), "normal");
+  assertEquals(strictestOf(["normal", "private"]), "private");
+  assertEquals(strictestOf(["health", "normal"]), "health");
+  assertEquals(strictestOf(["financial", "health"]), "intimate");
+  assertEquals(strictestOf(["normal", "secret"]), "intimate");
 });
 
 Deno.test("save_memories: the source body is server text and never below the attachment's marker", () => {

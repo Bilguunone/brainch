@@ -141,4 +141,43 @@ select pg_temp.check(pg_temp.fails('select public.connector_reads()', '%agents c
 select pg_temp.check((select count(*) = 0 from agent_reads), 'nor read its table');
 reset role;
 
+-- ===== 5. what a read showed, for the floor of what the chat saves ===========
+-- A Shared project whose summary line prints a Private goal. The line comes back with only the
+-- project's id, so a reply built on it must still be saved as Private (Codex review on PR 11).
+set role authenticated;
+select pg_temp.as_('7a7a7a7a-0000-4000-8000-00000000000a');
+select public.propose('{"body":"Quiet Move is my weekend project.","confidence":"confirmed","sensitivity":"normal"}',
+  '[{"entity":{"name":"Quiet Move","kind":"project"},"predicate":"note","value":"weekend","text":"Quiet Move is my weekend project.","quote":"Quiet Move is my weekend project."}]', 'app');
+select public.propose('{"body":"For Quiet Move I want to leave the city before the lease ends.","confidence":"confirmed","sensitivity":"private"}',
+  '[{"entity":{"name":"Quiet Move","kind":"project"},"predicate":"goal","value":"leave the city before the lease ends","text":"Leave the city before the lease ends.","quote":"I want to leave the city before the lease ends."}]', 'app');
+reset role;
+create temp table qm as select (select id from entities where name = 'Quiet Move') as e;
+grant select on qm to authenticated;
+set role authenticated;
+
+select pg_temp.as_('7a7a7a7a-0000-4000-8000-00000000000a');
+select pg_temp.check((select sensitivity = 'normal' from entities where id = (select e from qm)), 'the project itself is Shared');
+select pg_temp.as_('7a7a7a7a-0000-4000-8000-00000000000a', 'chat');
+select pg_temp.check((select (public.get_entity(e::text, 'line'))->>'line' like '%Leave the city%' from qm),
+  'the chat''s summary line prints the Private goal, with no claim id');
+select pg_temp.check((select 'private' = any (public.shown_sensitivities('{}', array[e])) from qm),
+  'a read that showed only the line still counts as Private');
+select pg_temp.check((select public.shown_sensitivities('{}', array[elm]) = '{normal}' from ids),
+  'a Shared topic with nothing Private in its line stays Shared');
+select pg_temp.check((select 'private' = any (public.shown_sensitivities('{}', array[robin])) from ids),
+  'a Private topic counts as Private');
+select pg_temp.check((select public.shown_sensitivities(array[robin_claim], '{}') = '{private}' from ids),
+  'a Private memory read by id counts as Private');
+select pg_temp.check((select public.shown_sensitivities(null, null) = '{}'), 'nothing shown, nothing counted');
+
+select pg_temp.as_('7a7a7a7a-0000-4000-8000-00000000000a', 'oauth');
+select pg_temp.check((select coalesce((public.get_entity(e::text, 'line'))->>'line', '') not like '%Leave the city%' from qm),
+  'a connector''s summary line leaves the Private goal out');
+select pg_temp.check((select public.shown_sensitivities('{}', array[e]) = '{normal}' from qm),
+  'and a connector learns nothing about it from the floor');
+select pg_temp.as_('7b7b7b7b-0000-4000-8000-00000000000b');
+select pg_temp.check((select public.shown_sensitivities(array[robin_claim], array[robin, elm]) = '{}' from ids),
+  'another user''s rows count for nothing');
+reset role;
+
 delete from auth.users where id in ('7a7a7a7a-0000-4000-8000-00000000000a', '7b7b7b7b-0000-4000-8000-00000000000b');

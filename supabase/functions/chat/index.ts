@@ -5,8 +5,9 @@
 // Three database sessions:
 //   userDb  - the user's own token: conversations, the turn lock, attachments the user picks,
 //             request-id lookups. Row-level security keeps every read to the caller's own rows.
-//   agentDb - same token plus `x-brainch-agent: chat`, which the SQL treats as an agent: Shared
-//             memories only, writes go to the Inbox unless Auto-add is on. Every memory tool call
+//   agentDb - same token plus `x-brainch-agent: chat`, which the SQL treats as the in-app agent:
+//             it reads Private memories too (connectors don't), and its writes go to the Inbox
+//             unless Auto-add is on, minus off-limits topics. Every memory tool call
 //             and every citation check goes through this one.
 //   adminDb - service role, only for chat rows in a conversation userDb has already shown to be the
 //             caller's: storing messages and reading the raw transcript, which clients can't read.
@@ -232,9 +233,16 @@ Deno.serve(async (req) => {
         mergeIds(attachmentCandidates, { claims: [data.id], entities: [data.entity_id] });
       } else if (a.type === "topic") {
         const { data, error } = await agentDb.rpc("get_entity", { p_ref: a.id, p_depth: "brief" });
-        if (error || !data?.found) throw new InputError("attachment_not_found", "That topic is Private or gone, so it can't be attached");
-        resolved.push(resolveTopic(a.id, data));
-        mergeIds(attachmentCandidates, candidatesFrom("get_entity", {}, data));
+        if (error || !data?.found) throw new InputError("attachment_not_found", "That topic is gone, so it can't be attached");
+        const shown = candidatesFrom("get_entity", {}, data);
+        const [{ data: ents }, { data: cls }] = await Promise.all([
+          agentDb.from("entities").select("sensitivity").in("id", shown.entities.length ? shown.entities : [a.id]),
+          shown.claims.length ? agentDb.from("claims").select("sensitivity").in("id", shown.claims) : Promise.resolve({ data: [] }),
+        ]);
+        const sens = [...(ents ?? []), ...(cls ?? [])]
+          .reduce((f: Sensitivity, r: { sensitivity: Sensitivity }) => stricter(f, r.sensitivity), "normal" as Sensitivity);
+        resolved.push(resolveTopic(a.id, data, sens));
+        mergeIds(attachmentCandidates, shown);
       } else if (a.type === "source") {
         const { data } = await userDb.from("sources").select("id,title,body,kind,sensitivity").eq("id", a.id).maybeSingle();
         if (!data) throw new InputError("attachment_not_found", "That source isn't there anymore");
@@ -360,10 +368,15 @@ Deno.serve(async (req) => {
     if (from === "message") return message ? { body: message, title: null, kind: "chat", floor: "normal" } : null;
     if (from === "confirmation") {
       if (!message || !previousReply) return null;
-      // The reply may have drawn on a Private attachment, so the strictest attachment sets the floor.
+      // The reply may have drawn on a Private attachment or a Private memory it looked up, so the
+      // strictest of those sets the floor.
       const { data: atts } = await adminDb.from("chat_attachments").select("sensitivity")
         .eq("conversation_id", c.id).eq("owner_id", c.owner_id).is("revoked_at", null);
-      const floor = (atts ?? []).reduce((f: Sensitivity, a: { sensitivity: Sensitivity }) => stricter(f, a.sensitivity), "normal" as Sensitivity);
+      const { data: read } = candidates.claims.length
+        ? await agentDb.from("claims").select("sensitivity").in("id", candidates.claims)
+        : { data: [] };
+      const floor = [...(atts ?? []), ...(read ?? [])]
+        .reduce((f: Sensitivity, a: { sensitivity: Sensitivity }) => stricter(f, a.sensitivity), "normal" as Sensitivity);
       return { body: confirmationBody(previousReply, message), title: "Confirmed in chat", kind: "chat", floor };
     }
     if (!isUuid(from)) return null;

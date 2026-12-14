@@ -1,5 +1,5 @@
 -- Chat references, actions, request ids and the history read: references are re-checked on every
--- read (ownership, Shared-only, explicit private attachment, retirement, merges), actions are
+-- read (ownership, retirement, merges), actions are
 -- allowlisted, the raw transcript is closed to clients, and request ids are unique per user.
 -- Fictional data only (public repo).
 
@@ -126,16 +126,16 @@ select pg_temp.check((select not (r->1 ? 'api_json') and not (r->1 ? 'retrieved'
   'history carries no transcript, candidates or write log');
 select pg_temp.check((select r->1->'references'->'claims' = jsonb_build_array(
     jsonb_build_object('id', honey, 'entity_id', wren), jsonb_build_object('id', bees, 'entity_id', wren),
-    jsonb_build_object('id', sabbatical, 'entity_id', wren)) from h, ids),
-  'references keep order: Shared ones plus the private memory attached here; the unattached private one and the unknown id drop');
+    jsonb_build_object('id', sabbatical, 'entity_id', wren), jsonb_build_object('id', bp, 'entity_id', (select entity_id from claims where id = bp))) from h, ids),
+  'references keep order, Private ones included (the in-app chat reads them); the unknown id drops');
 select pg_temp.check((select r->1->'references'->'entities' = jsonb_build_array(jsonb_build_object('id', wren)) from h, ids),
   'unknown entities drop');
 select pg_temp.check((select r->1->'actions' = jsonb_build_array(
     jsonb_build_object('type', 'open_topic', 'entity_id', wren, 'label', 'Explore Wren'),
     jsonb_build_object('type', 'review_inbox', 'label', 'Review memories')) from h, ids),
   'actions: only allowlisted types with live targets');
-select pg_temp.check((select public.chat_history(conv2)->1->'references'->'claims' = '[]'::jsonb from ids),
-  'a private memory attached in one conversation grants nothing in another');
+select pg_temp.check((select public.chat_history(conv2)->1->'references'->'claims' = jsonb_build_array(jsonb_build_object('id', sabbatical, 'entity_id', wren)) from ids),
+  'a Private memory shows in a conversation it was never attached to');
 
 -- paging backward
 select pg_temp.check((select jsonb_array_length(public.chat_history(conv, 1)) = 1
@@ -154,9 +154,9 @@ reset role;
 update entities set sensitivity = 'private' where id = (select wren from ids);
 set role authenticated;
 select pg_temp.as_('5a5a5a5a-0000-4000-8000-00000000000a');
-select pg_temp.check((select public.chat_history(conv)->1->'references'->'entities' = '[]'::jsonb
-                         and public.chat_history(conv)->1->'actions' = '[{"type":"review_inbox","label":"Review memories"}]'::jsonb from ids),
-  'a topic made Private drops from references and its open_topic action goes');
+select pg_temp.check((select public.chat_history(conv)->1->'references'->'entities' = jsonb_build_array(jsonb_build_object('id', wren))
+                         and jsonb_array_length(public.chat_history(conv)->1->'actions') = 2 from ids),
+  'a topic made Private keeps its reference and open_topic action');
 reset role;
 update entities set sensitivity = 'normal' where id = (select wren from ids);
 insert into entities (id, owner_id, kind, name, created_by) values ('c1c1c1c1-0000-4000-8000-0000000000aa', '5a5a5a5a-0000-4000-8000-00000000000a', 'person', 'Wren B.', 'user');
@@ -171,8 +171,8 @@ delete from entities where id = 'c1c1c1c1-0000-4000-8000-0000000000aa';
 delete from chat_attachments where conversation_id = (select conv from ids);
 set role authenticated;
 select pg_temp.as_('5a5a5a5a-0000-4000-8000-00000000000a');
-select pg_temp.check((select not (public.chat_history(conv)->1->'references'->'claims' @> jsonb_build_array(jsonb_build_object('id', sabbatical, 'entity_id', wren))) from ids),
-  'removing the attachment revokes the private reference');
+select pg_temp.check((select public.chat_history(conv)->1->'references'->'claims' @> jsonb_build_array(jsonb_build_object('id', sabbatical, 'entity_id', wren)) from ids),
+  'removing the attachment leaves the reference to the owner''s own memory');
 
 -- ===== 3. other accounts and agents ===========================================
 select pg_temp.as_('5b5b5b5b-0000-4000-8000-00000000000b');

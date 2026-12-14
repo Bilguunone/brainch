@@ -142,15 +142,15 @@ export function resolveMemory(row: { id: string; text: string; sensitivity: stri
   };
 }
 
-// A topic (entity) the user @-mentioned: its brief, read through the agent session, so only its
-// Shared facts come along.
-export function resolveTopic(id: string, brief: unknown): ResolvedAttachment {
+// A topic (entity) the user @-mentioned: its brief, read through the chat agent's session.
+// sensitivity is the strictest of the topic and the memories its brief shows.
+export function resolveTopic(id: string, brief: unknown, sensitivity: Sensitivity = "normal"): ResolvedAttachment {
   const b = (brief ?? {}) as Record<string, unknown>;
   const name = typeof b.name === "string" ? b.name : null;
   const text = clip(typeof brief === "string" ? brief : JSON.stringify(brief), LIMITS.text);
   return {
     type: "topic", ref_id: id, title: name, url: null, provider: null,
-    summary: clip(text, LIMITS.summary), body: text, sensitivity: "normal", source_kind: "chat",
+    summary: clip(text, LIMITS.summary), body: text, sensitivity, source_kind: "chat",
   };
 }
 

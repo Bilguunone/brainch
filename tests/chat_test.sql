@@ -62,11 +62,11 @@ select pg_temp.check((select count(*) = 2 from claims where status = 'active'), 
 select pg_temp.as_('77777777-7777-7777-7777-777777777777', 'chat');
 select pg_temp.check(public.caller_is_agent(), 'the x-brainch-agent header makes the caller an agent');
 select pg_temp.check(public.current_actor() = 'agent:brainch-chat', 'its actor is agent:brainch-chat');
-select pg_temp.check((select count(*) = 1 from claims where status = 'active'), 'the chat agent sees only Shared memories');
-select pg_temp.check((select bool_and(sensitivity = 'normal') from claims), 'no Private claim reaches the chat agent');
-select pg_temp.check((select bool_and(sensitivity = 'normal') from sources), 'no Private source reaches the chat agent');
-select pg_temp.check((select count(*) = 0 from public.search_claims('blood pressure', null, null, 10)),
-  'search through the chat agent skips Private memories');
+select pg_temp.check((select count(*) = 2 from claims where status = 'active'), 'the chat agent reads Private memories too (it''s the user''s own app)');
+select pg_temp.check((select count(*) = 1 from claims where sensitivity = 'health'), 'including a health one');
+select pg_temp.check((select count(*) = 2 from sources), 'and their sources');
+select pg_temp.check((select count(*) = 1 from public.search_claims('blood pressure', null, null, 10)),
+  'search through the chat agent finds Private memories');
 
 create temp table chat_out (r jsonb);
 grant all on chat_out to authenticated;

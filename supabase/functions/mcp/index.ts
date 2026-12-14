@@ -8,7 +8,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import {
   AuthError, backfillEmbeddings, canEmbed, claimHistory, describePredicates, embed, getEntity, isAuthError,
-  type Json, openQuestions, predicates, proposeMemories, searchMemories, takeLimits,
+  type Json, logRead, type ReadKind, openQuestions, predicates, readIds, proposeMemories, searchMemories, takeLimits,
 } from "../_shared/memory.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -38,7 +38,8 @@ Write with propose. Rules the server enforces:
 - A single-valued fact (e.g. lives_in) that already exists must be changed with op "supersede" + target_id.
 - What you propose usually waits in the user's Inbox until they keep it. If they turned on Auto-add, it lands right away;
   each result's status says which (active = saved, pending = in the Inbox). Say so briefly; don't overclaim.
-Don't save throwaway chatter, opt-outs ("don't save this", "off the record"), hypotheticals, or raw secrets.`;
+Don't save throwaway chatter, opt-outs ("don't save this", "off the record"), hypotheticals, or raw secrets.
+If a save fails as off_limits, the user has ruled that topic out: don't retry or rephrase it, just say it wasn't saved.`;
 
 function tools(predicates: string[]) {
   return [
@@ -186,15 +187,22 @@ function toolText(payload: unknown, isError = false) {
 // Tool calls
 // ---------------------------------------------------------------------------
 
+// Records what a read showed the agent (for the app's "last read by"), then returns it.
+// deno-lint-ignore no-explicit-any
+function logged(db: any, tool: string, kind: ReadKind, args: Json, out: unknown) {
+  logRead(db, tool, readIds(kind, args, out));
+  return toolText(out);
+}
+
 // deno-lint-ignore no-explicit-any
 async function callTool(db: any, name: string, args: Json) {
   if (name === "search") {
     if (!String(args.query ?? "").trim()) return toolText("query is required", true);
-    return toolText(await searchMemories(db, args as { query: string }));
+    return logged(db, name, "search", args, await searchMemories(db, args as { query: string }));
   }
-  if (name === "get_entity") return toolText(await getEntity(db, args.ref, args.depth ?? "brief"));
-  if (name === "history") return toolText(await claimHistory(db, args.claim_id));
-  if (name === "open_questions") return toolText(await openQuestions(db, args.limit ?? 10));
+  if (name === "get_entity") return logged(db, name, "entity", args, await getEntity(db, args.ref, args.depth ?? "brief"));
+  if (name === "history") return logged(db, name, "history", args, await claimHistory(db, args.claim_id));
+  if (name === "open_questions") return logged(db, name, "questions", args, await openQuestions(db, args.limit ?? 10));
   if (name === "propose") {
     const out = await proposeMemories(db, args.source ?? {}, args.ops, "mcp");
     // validation failures go back to the model so it can fix the proposal

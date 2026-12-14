@@ -74,12 +74,15 @@ Ignore events you don't know: new ones may be added. `text` deltas always carry 
 in plain text, so a client that shows only `text` misses nothing it needs to read. References and
 actions add to the answer; they never replace words in it.
 
-Closing the connection stops the reply. What was written so far is kept with status `stopped`.
+Closing the connection does **not** stop the reply: the server finishes it and stores it, and the
+app gets it back by retrying with the same `request_id`. To stop, call
+`rpc("chat_stop", { p_conversation: id })` (returns `false` when nothing is running). The reply
+ends within about a second, and what was written so far is kept with `status: "stopped"`.
 
 Sample streams, one per case, are in [`docs/fixtures/chat/`](fixtures/chat/): `cited.sse`,
 `uncited.sse`, `mixed_writes.sse` (a save that lands and a deletion that waits),
 `private_attachment.sse`, `stopped.sse` (a partial reply), `legacy.sse` (no `request_id`),
-`regenerate.sse`, `regenerate_failed.sse`, `replay.sse` and `history.json`. The tests in
+`regenerate.sse`, `regenerate_failed.sse`, `timeout.sse`, `replay.sse` and `history.json`. The tests in
 `supabase/functions/chat/references_test.ts` check them against this contract.
 
 ### References
@@ -111,7 +114,8 @@ Actions only navigate. Opening the Inbox shows the usual Keep and Toss; nothing 
 deleted by tapping an action, and no action carries a URL. History re-checks `open_topic` targets
 the same way as references.
 
-`error` codes during the stream: `refused`, `model_busy`, `model_error`, `unauthorized`, `server_error`.
+`error` codes during the stream: `refused`, `model_busy`, `model_error`, `unauthorized`, `server_error`,
+and `timeout` (the reply hit the time limit; it's stored with `status: "stopped"`).
 
 ### Errors before the stream starts
 
@@ -153,12 +157,23 @@ How the app recovers:
 * **Disconnect before `start`**: retry with the same `request_id`.
 * **Stream cut, or `done` never arrived**: retry with the same `request_id`. You get the finished
   reply, or `in_progress` while it's still running (retry after a few seconds, or read history).
-* **Stop**: close the connection. The partial reply is stored with `status: "stopped"`. Retrying
-  that `request_id` replays the partial reply; to get a full answer, regenerate.
-* **Timeout**: the server ends a reply after about 150 seconds with `status: "stopped"`; the turn
-  lock clears after 180 seconds even if the function died.
+* **Stop**: call `chat_stop`, then close the connection. The partial reply is stored with
+  `status: "stopped"`. Retrying that `request_id` replays the partial reply; to get a full answer,
+  regenerate. (Before this release, closing the connection was Stop. Old builds that only close
+  the connection now get the whole answer saved in history instead.)
+* **Timeout**: the server stops a reply after about 140 seconds, saves it with `status: "stopped"`
+  and sends `error` `timeout`. The turn lock clears after 180 seconds even if the function died.
 * **App relaunch**: read history. A user message with no reply after it was interrupted: retry it
   with its `request_id` (it's in history), or regenerate.
+
+### Saying yes to a proposed memory
+
+When the agent offers to save something ("Should I save 'Ash is my partner'?") and the user says
+yes, the agent saves from a `confirmation` source: its previous reply plus the user's answer. The
+memory quotes the exact words the user agreed to, and the Inbox shows the source as
+"Confirmed in chat". It can be no less private than the strictest attachment in the conversation.
+The agent is told to treat guesses as guesses (confidence `inferred`, and to ask before saving
+one), and that romantic and family relationships are Private unless the user says otherwise.
 
 ### Regenerate
 
@@ -176,9 +191,14 @@ end.
   memories next to it stay hidden.
 * The attachment stays in that conversation, so later turns can still use and cite it. Another
   conversation gets nothing from it.
-* If the user removes the memory, retires it or deletes the attachment, references to it drop out
-  of history right away. The words the model already read stay in that conversation's transcript
-  (the model sees them on later turns there) until the conversation is deleted.
+* Taking it back scrubs it. When the user deletes the attachment
+  (`from("chat_attachments").delete().eq("id", attachmentId)`), or retires the memory it points to,
+  the server clears its stored copy, replaces its block in the model's transcript with a "removed"
+  marker, and marks it `removed: true` in that message's `attachments`. References to it drop out
+  of history right away, and later turns can't read, cite or save from it. This works for every
+  attachment type, Shared or Private.
+* What it doesn't undo: words the model already wrote in its own replies, and memories already
+  saved from the attachment (those are ordinary memories; retire them like any other).
 * Attachments send a summary by default; `text` only when the user chose to send all of it.
   Photos are always a description; pixels are never needed.
 
@@ -233,11 +253,13 @@ Order matters, because the last migration closes message writes to clients:
 1. `supabase db push` up to `20261214000012_chat_references.sql`: new columns, `chat_history`,
    the reference checks. Additive; the old function keeps working.
 2. Deploy the `chat` function (it writes with the service role, so it works before and after step 3).
-3. `supabase db push` for `20261214000013_chat_lockdown.sql`: clients can no longer read
+3. `supabase db push` for `20261214000013_chat_lockdown.sql` and
+   `20261214000014_chat_stop_and_revoke.sql`: clients can no longer read
    `api_json` or write messages. Every column the old history query reads stays readable.
 4. Ship the app changes whenever; old app builds keep working at every step.
 
 Rollback, in reverse: re-grant (`grant select, insert, update on chat_messages to authenticated;
 grant insert, update on chat_attachments to authenticated;`) before redeploying an older function,
 because the old function writes with the user's token. The columns and `chat_history` from step 1
-can stay; old code ignores them.
+can stay; old code ignores them. Migration 14 is additive too (a column, `chat_stop`, scrub
+triggers); an older function simply ignores Stop requests.

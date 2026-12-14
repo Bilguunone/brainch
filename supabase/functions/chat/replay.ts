@@ -20,6 +20,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   model_error: "Claude couldn't answer. Try again.",
   unauthorized: "Sign in again",
   server_error: "Something went wrong. Try again.",
+  timeout: "That took too long, so it stopped. Try asking again.",
 };
 
 export function replayEvents(

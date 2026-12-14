@@ -14,6 +14,17 @@ supabase functions deploy mcp --no-verify-jwt
 
 Optional: set `BRAINCH_MCP_URL` as a function secret if you put the function behind a custom domain.
 
+The in-app chat is a second function. It needs an Anthropic API key (a Console account at
+platform.claude.com, billed separately from a Claude plan):
+
+```bash
+supabase secrets set ANTHROPIC_API_KEY=sk-ant-...
+supabase functions deploy chat --no-verify-jwt
+```
+
+Optional secrets: `BRAINCH_CHAT_MODEL` (default `claude-opus-5-5`) and `BRAINCH_CHAT_EFFORT`
+(default `low`). See [chat-api.md](chat-api.md).
+
 ## 2. OAuth (so Claude and ChatGPT can connect)
 
 In the dashboard, go to **Authentication → OAuth Server**:

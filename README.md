@@ -2,7 +2,7 @@
 
 Brainch is a personal memory graph that you can see and edit in a native Mac and iOS app, and that AI agents like Claude and ChatGPT can read and update through an MCP connector.
 
-This repo holds the **backend**: a Supabase Postgres schema (the memory engine) and one edge function (the MCP server). The app comes later.
+This repo holds the **backend**: a Supabase Postgres schema (the memory engine) and two edge functions, the MCP server and the in-app chat.
 
 ## The engine in one picture
 
@@ -38,6 +38,9 @@ Design doc: [Brainch memory engine v1](https://claude.ai/artifact/VnNm3RT76BtVhw
 | `supabase/migrations/…_auto_add.sql` | opt-in Auto-add: `get_settings`, `set_auto_add`, `auto_added`; agent writes land without the Inbox, sensitivity unchanged |
 | `supabase/migrations/…_accounts_and_limits.sql` | new-user setup, `delete_account`, the agent ceiling on project links, per-user rate limits |
 | `supabase/functions/mcp/` | the MCP server: `search`, `get_entity`, `propose`, `history`, `open_questions` |
+| `supabase/migrations/…_chat.sql` | in-app chat: conversations, messages, attachments, and the chat agent's header that makes it an agent |
+| `supabase/functions/chat/` | the in-app chat agent: streams a reply from Claude, with the same memory tools as MCP ([docs/chat-api.md](docs/chat-api.md)) |
+| `supabase/functions/_shared/` | the memory operations both functions use |
 | `tests/` | engine tests against plain Postgres + pgvector |
 
 ## Run the tests
@@ -49,7 +52,7 @@ tests/run_local.sh                                  # uses `sudo -u postgres psq
 PSQL="psql -h localhost -U postgres" tests/run_local.sh
 ```
 
-CI runs the same thing, plus `deno check` on the edge function.
+CI runs the same thing, plus `deno check` on both edge functions and `deno test supabase/functions/chat/`.
 
 ## Deploy
 

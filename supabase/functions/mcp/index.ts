@@ -6,6 +6,10 @@
 // agent ceiling and "agents go to the Inbox" unless the user turned on Auto-add).
 
 import { createClient } from "npm:@supabase/supabase-js@2";
+import {
+  AuthError, backfillEmbeddings, canEmbed, claimHistory, describePredicates, embed, getEntity, isAuthError,
+  type Json, openQuestions, predicates, proposeMemories, searchMemories, takeLimits,
+} from "../_shared/memory.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
@@ -16,8 +20,6 @@ const RESOURCE_METADATA_URL = `${MCP_URL}/.well-known/oauth-protected-resource`;
 
 const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const SERVER_INFO = { name: "brainch", version: "0.2.0" };
-const EMBED_BUDGET_MS = 800; // cold model load can be slow: fall back to keywords instead of waiting
-const BACKFILL_BUDGET_MS = 4_000; // per search: embed what fits, the next search picks up the rest
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -37,10 +39,6 @@ Write with propose. Rules the server enforces:
 - What you propose usually waits in the user's Inbox until they keep it. If they turned on Auto-add, it lands right away;
   each result's status says which (active = saved, pending = in the Inbox). Say so briefly; don't overclaim.
 Don't save throwaway chatter, opt-outs ("don't save this", "off the record"), hypotheticals, or raw secrets.`;
-
-type Json = Record<string, unknown>;
-
-let predicateCache: { at: number; rows: { key: string; label: string; value_type: string; cardinality: string; enum_values: string[] | null }[] } | null = null;
 
 function tools(predicates: string[]) {
   return [
@@ -158,25 +156,6 @@ function tools(predicates: string[]) {
 }
 
 // ---------------------------------------------------------------------------
-// Embeddings: gte-small runs inside the edge runtime, so no third party sees memories.
-// ---------------------------------------------------------------------------
-
-// deno-lint-ignore no-explicit-any
-const SupabaseAI = (globalThis as any).Supabase?.ai;
-let embedSession: { run: (t: string, o: Json) => Promise<number[]> } | null = null;
-
-async function embed(text: string): Promise<string | null> {
-  if (!SupabaseAI) return null;
-  embedSession ??= new SupabaseAI.Session("gte-small");
-  const out = await embedSession!.run(text, { mean_pool: true, normalize: true });
-  return `[${Array.from(out).join(",")}]`;
-}
-
-function withBudget<T>(p: Promise<T>, ms: number): Promise<T | null> {
-  return Promise.race([p.catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), ms))]);
-}
-
-// ---------------------------------------------------------------------------
 // HTTP plumbing
 // ---------------------------------------------------------------------------
 
@@ -203,12 +182,6 @@ function toolText(payload: unknown, isError = false) {
   return { content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) }], isError };
 }
 
-function isAuthError(e: { code?: string; message?: string } | null) {
-  return !!e && (e.code === "PGRST301" || e.code === "PGRST302" || /jwt/i.test(e.message ?? ""));
-}
-
-class AuthError extends Error {}
-
 // ---------------------------------------------------------------------------
 // Tool calls
 // ---------------------------------------------------------------------------
@@ -216,84 +189,19 @@ class AuthError extends Error {}
 // deno-lint-ignore no-explicit-any
 async function callTool(db: any, name: string, args: Json) {
   if (name === "search") {
-    const query = String(args.query ?? "").trim();
-    if (!query) return toolText("query is required", true);
-    const vec = await withBudget(embed(query), EMBED_BUDGET_MS);
-    const { data, error } = await db.rpc("search_claims", {
-      p_query: query,
-      p_embedding: vec,
-      p_project: args.project ?? null,
-      p_limit: args.limit ?? 10,
-    });
-    if (error) throw error;
-    // Start the backfill unconditionally: with optional chaining on waitUntil, its argument was
-    // never evaluated when EdgeRuntime wasn't on globalThis, so missing embeddings never filled.
-    // Fill up to 25 per search (was 5, which took 50+ searches to cover a few hundred memories).
-    const backfill = backfillEmbeddings(db, 25, BACKFILL_BUDGET_MS).catch(() => 0);
-    // deno-lint-ignore no-explicit-any
-    (globalThis as any).EdgeRuntime?.waitUntil?.(backfill);
-    return toolText({ semantic: vec !== null, results: data });
+    if (!String(args.query ?? "").trim()) return toolText("query is required", true);
+    return toolText(await searchMemories(db, args as { query: string }));
   }
-
-  if (name === "get_entity") {
-    const { data, error } = await db.rpc("get_entity", { p_ref: String(args.ref ?? ""), p_depth: args.depth ?? "brief" });
-    if (error) throw error;
-    return toolText(data);
-  }
-
+  if (name === "get_entity") return toolText(await getEntity(db, args.ref, args.depth ?? "brief"));
+  if (name === "history") return toolText(await claimHistory(db, args.claim_id));
+  if (name === "open_questions") return toolText(await openQuestions(db, args.limit ?? 10));
   if (name === "propose") {
-    const ops = Array.isArray(args.ops) ? (args.ops as Json[]) : [];
-    // embed on write (in parallel, within budget) so reads never pay for it
-    const vectors = await Promise.all(
-      ops.map((o) => (typeof o.text === "string" ? withBudget(embed(o.text), EMBED_BUDGET_MS * 2) : Promise.resolve(null))),
-    );
-    const withVectors = ops.map((o, i) => (vectors[i] ? { ...o, embedding: JSON.parse(vectors[i]!) } : o));
-    const { data, error } = await db.rpc("propose", { p_source: args.source ?? {}, p_ops: withVectors, p_client: "mcp" });
-    if (error) {
-      if (isAuthError(error)) throw new AuthError();
-      // validation failures go back to the model so it can fix the proposal
-      return toolText(`Rejected, nothing was saved: ${error.message}`, true);
-    }
-    const routed = (data as { routed?: string })?.routed;
-    const note = routed === "landed" ? "Saved to the user's Brainch memory (Auto-add is on)."
-      : routed === "mixed" ? "Partly saved (Auto-add is on); claims with status pending wait in the user's Inbox."
-      : "Waiting in the user's Brainch Inbox until they keep it.";
-    return toolText({ ...data, note });
+    const out = await proposeMemories(db, args.source ?? {}, args.ops, "mcp");
+    // validation failures go back to the model so it can fix the proposal
+    if (!out.ok) return toolText(`Rejected, nothing was saved: ${out.message}`, true);
+    return toolText({ ...out.result, note: out.note });
   }
-
-  if (name === "history") {
-    const { data, error } = await db.rpc("claim_history", { p_claim: args.claim_id });
-    if (error) throw error;
-    return toolText(data);
-  }
-
-  if (name === "open_questions") {
-    const { data, error } = await db.rpc("claim_checks", { p_limit: Math.min(Number(args.limit ?? 10) || 10, 50) });
-    if (error) throw error;
-    return toolText({ questions: data });
-  }
-
   return toolText(`Unknown tool: ${name}`, true);
-}
-
-// Fill in embeddings that are missing (app writes, imports, or writes that hit the cold-start
-// budget). Stops at `max` rows or when `budgetMs` runs out, so a search never holds the worker long.
-// deno-lint-ignore no-explicit-any
-async function backfillEmbeddings(db: any, max = 20, budgetMs = BACKFILL_BUDGET_MS): Promise<number> {
-  if (!SupabaseAI) return 0;
-  const deadline = Date.now() + budgetMs;
-  const { data, error } = await db.from("claims").select("id,text").is("embedding", null)
-    .in("status", ["active", "pending"]).order("created_at", { ascending: false }).limit(max);
-  if (error || !data?.length) return 0;
-  const items = [];
-  for (const row of data as { id: string; text: string }[]) {
-    if (Date.now() > deadline) break;
-    const v = await embed(row.text).catch(() => null);
-    if (v) items.push({ id: row.id, embedding: JSON.parse(v) });
-  }
-  if (!items.length) return 0;
-  const { data: n } = await db.rpc("set_embeddings", { p_items: items });
-  return n ?? 0;
 }
 
 // Operator sweep: embeds a few missing claims for every user with the service role (no RLS).
@@ -303,7 +211,7 @@ async function backfillEmbeddings(db: any, max = 20, budgetMs = BACKFILL_BUDGET_
 async function backfillAll(max: number): Promise<{ embedded: number; remaining: number | null }> {
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY!, { auth: { persistSession: false, autoRefreshToken: false } });
   let embedded = 0;
-  if (SupabaseAI) {
+  if (canEmbed()) {
     const { data } = await admin.from("claims").select("id,text").is("embedding", null)
       .in("status", ["active", "pending"]).order("created_at", { ascending: false }).limit(max);
     for (const row of (data ?? []) as { id: string; text: string }[]) {
@@ -331,16 +239,6 @@ async function missingEmbeddings(db: any): Promise<number | null> {
   return error ? null : count;
 }
 
-// deno-lint-ignore no-explicit-any
-async function predicateKeys(db: any): Promise<string[]> {
-  if (!predicateCache || Date.now() - predicateCache.at > 5 * 60_000) {
-    const { data, error } = await db.from("predicates").select("key,label,value_type,cardinality,enum_values").order("key");
-    if (error) throw error;
-    predicateCache = { at: Date.now(), rows: data };
-  }
-  return predicateCache.rows.map((r) => r.key);
-}
-
 // Per-user limits, counted in the database so every worker shares them. Generous for a person
 // and their agents, tight enough that a runaway loop or a leaked token can't hammer the engine.
 const LIMITS: Record<string, [number, number]> = { // bucket: [max calls, window seconds]
@@ -354,20 +252,11 @@ const LIMITS: Record<string, [number, number]> = { // bucket: [max calls, window
 // deno-lint-ignore no-explicit-any
 async function overLimit(db: any, tool: string | null): Promise<string | null> {
   const buckets = tool === null ? ["backfill"] : ["mcp", "mcp:day", ...(tool === "propose" ? ["mcp:propose"] : [])];
-  for (const b of buckets) {
-    const [max, windowS] = LIMITS[b];
-    const { data, error } = await db.rpc("rate_limit_take", { p_bucket: b, p_max: max, p_window_s: windowS });
-    if (error) {
-      if (isAuthError(error)) throw new AuthError();
-      continue; // never lock the user out because the limiter itself failed
-    }
-    if (data === false) {
-      return windowS >= 86_400
-        ? "Rate limit: too many Brainch calls today. Try again tomorrow."
-        : `Rate limit: too many Brainch calls in the last minute. Wait a minute and try again.`;
-    }
-  }
-  return null;
+  const over = await takeLimits(db, buckets.map((b) => [b, LIMITS[b][0], LIMITS[b][1]] as [string, number, number]));
+  if (!over) return null;
+  return over.windowS >= 86_400
+    ? "Rate limit: too many Brainch calls today. Try again tomorrow."
+    : `Rate limit: too many Brainch calls in the last minute. Wait a minute and try again.`;
 }
 
 // deno-lint-ignore no-explicit-any
@@ -389,13 +278,10 @@ async function handle(db: any, msg: Json) {
     case "ping":
       return rpcResult(id, {});
     case "tools/list": {
-      const preds = await predicateKeys(db);
-      const rows = predicateCache!.rows;
-      const list = tools(preds);
+      const rows = await predicates(db);
+      const list = tools(rows.map((r) => r.key));
       const propose = list.find((t) => t.name === "propose")!;
-      propose.description += " Predicates: " + rows
-        .map((r) => `${r.key} (${r.value_type}${r.enum_values ? ": " + r.enum_values.join("/") : ""}, ${r.cardinality})`)
-        .join("; ") + ".";
+      propose.description += " Predicates: " + describePredicates(rows) + ".";
       return rpcResult(id, { tools: list });
     }
     case "tools/call": {

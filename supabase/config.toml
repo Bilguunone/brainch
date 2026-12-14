@@ -5,3 +5,8 @@ project_id = "brainch"
 # The MCP function answers unauthenticated requests itself (401 + OAuth metadata pointer),
 # so the gateway must not reject them first. PostgREST still verifies every token.
 verify_jwt = false
+
+# The chat function checks the token itself (every database call goes through PostgREST, which
+# verifies it), the same way the MCP function does.
+[functions.chat]
+verify_jwt = false

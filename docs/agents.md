@@ -103,11 +103,12 @@ section and propose each item with the section's text as the source. Every item 
 
 Every new Shared or Private memory gets up to 8 tags for what it could affect ("tall keyboard":
 desk posture, wrists, shoulders, back) from a small model (`BRAINCH_ENRICH_MODEL`, default
-`claude-haiku-5-5`), one call per write and per batch of 25. Health, money and intimate memories
+`claude-haiku-5-5`), one call per write and per batch of 10. Health, money and intimate memories
 are never sent; they're marked as done with no tags. `BRAINCH_ENRICH=off` turns it off.
 
 Tag existing memories with the operator sweep, repeated until `remaining` is 0:
 
 ```bash
-curl -X POST "$SUPABASE_URL/functions/v1/mcp/backfill?enrich=1" -H "Authorization: Bearer $SERVICE_ROLE_KEY"
+# the secret key (sb_secret_…, from `supabase projects api-keys --reveal`), not the legacy JWT
+curl -X POST "$SUPABASE_URL/functions/v1/mcp/backfill?enrich=1&n=10" -H "Authorization: Bearer $SECRET_KEY"
 ```

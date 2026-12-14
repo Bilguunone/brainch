@@ -374,9 +374,9 @@ async function backfillAll(max: number): Promise<{ embedded: number; remaining: 
 
 // Operator sweep for enrichment: tags one batch of every user's untagged memories. Reads with the
 // service role too; enrichPending itself skips health, money and intimate memories.
-async function enrichAll(): Promise<{ tagged: number; remaining: number | null; input_tokens: number; output_tokens: number }> {
+async function enrichAll(max: number): Promise<{ tagged: number; remaining: number | null; input_tokens: number; output_tokens: number }> {
   const a = admin();
-  const out = await enrichPending(a, a, 25);
+  const out = await enrichPending(a, a, max);
   const { count } = await a.from("claims").select("id", { count: "exact", head: true })
     .is("enriched_at", null).in("status", ["active", "pending"]).neq("op", "retract");
   return { tagged: out.tagged, remaining: count ?? null, ...out.usage };
@@ -491,11 +491,11 @@ Deno.serve(async (req) => {
   // in batches until none are left or ~20 s pass. Call it again while `remaining` is above 0.
   if (req.method === "POST" && url.pathname.endsWith("/backfill")) {
     if (sameSecret(auth.replace(/^Bearer\s+/i, ""), SERVICE_ROLE_KEY)) {
+      const n = Math.min(Math.max(Number(url.searchParams.get("n")) || 5, 1), 25);
       if (url.searchParams.get("enrich") === "1") {
         if (!canEnrich()) return json({ error: "enrichment is off: no ANTHROPIC_API_KEY or BRAINCH_ENRICH=off" }, 503);
-        return json(await enrichAll());
+        return json(await enrichAll(Math.min(n, 10)));
       }
-      const n = Math.min(Math.max(Number(url.searchParams.get("n")) || 5, 1), 25);
       return json(await backfillAll(n));
     }
     const limited = await overLimit(db, null).catch((e) => {
@@ -512,7 +512,7 @@ Deno.serve(async (req) => {
       if (n === 0) break; // nothing left, or nothing could be embedded: don't spin
     }
     // the app calls this after its own writes, so its memories get "affects" tags here too
-    const enriched = await withBudget(enrichPending(db, admin(), 25), 20_000);
+    const enriched = await withBudget(enrichPending(db, admin(), 10), 20_000);
     return json({ embedded, remaining: await missingEmbeddings(db), tagged: enriched?.tagged ?? 0 });
   }
 

@@ -9,7 +9,6 @@
 // Reads go through the caller's client (row-level security decides what may be enriched); the
 // derived columns are written with the service role, because clients can't update claims.
 
-import Anthropic from "npm:@anthropic-ai/sdk@1.20.0";
 import { embed, withBudget } from "./memory.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -18,7 +17,7 @@ type Db = any;
 const API_KEY = Deno.env.get("ANTHROPIC_API_KEY");
 const MODEL = Deno.env.get("BRAINCH_ENRICH_MODEL") ?? "claude-haiku-5-5";
 const SENT = ["normal", "private"];
-const BATCH = 25;
+const BATCH = 10; // 25 at once (one call plus 25 embeddings) overruns the free tier worker
 
 export function canEnrich() {
   return !!API_KEY && Deno.env.get("BRAINCH_ENRICH") !== "off";
@@ -65,19 +64,24 @@ export function cleanAffects(raw: unknown): string[] {
   return out;
 }
 
-// One model call for up to 25 memories. Returns tags by row index, and what it cost in tokens.
+// One model call for up to BATCH memories. Returns tags by row index, and what it cost in tokens.
 export async function tagAffects(rows: { text: string; predicate: string }[]): Promise<{ tags: string[][]; usage: Usage }> {
-  const client = new Anthropic({ apiKey: API_KEY });
   const list = rows.map((r, i) => `${i + 1}. [${r.predicate}] ${r.text.replace(/\s+/g, " ").slice(0, 400)}`).join("\n");
-  // deno-lint-ignore no-explicit-any
-  const msg: any = await client.beta.messages.create({
-    model: MODEL,
-    max_tokens: 4_000,
-    system: ENRICH_PROMPT,
-    messages: [{ role: "user", content: `<memories>\n${list}\n</memories>` }],
-    // deno-lint-ignore no-explicit-any
-    output_config: { effort: "low", format: { type: "json_schema", schema: SCHEMA } } as any,
+  // Plain HTTP keeps the SDK out of the mcp worker, which runs on the free tier's tight budget.
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": API_KEY!, "anthropic-version": "2023-06-01" },
+    body: JSON.stringify({
+      model: MODEL,
+      max_tokens: 4_000,
+      system: ENRICH_PROMPT,
+      messages: [{ role: "user", content: `<memories>\n${list}\n</memories>` }],
+      output_config: { effort: "low", format: { type: "json_schema", schema: SCHEMA } },
+    }),
   });
+  // deno-lint-ignore no-explicit-any
+  const msg: any = await res.json();
+  if (!res.ok) throw new Error(`enrichment call failed: ${res.status} ${msg?.error?.message ?? ""}`);
   const usage = { input_tokens: msg.usage?.input_tokens ?? 0, output_tokens: msg.usage?.output_tokens ?? 0 };
   const tags: string[][] = rows.map(() => []);
   if (msg.stop_reason === "refusal") return { tags, usage };

@@ -7,6 +7,7 @@ import {
 } from "../_shared/memory.ts";
 import { isSensitivity, type Sensitivity, stricter } from "./attachments.ts";
 import { CHAT_CLIENT } from "./prompt.ts";
+import { candidatesFrom, type Ids } from "./references.ts";
 
 // deno-lint-ignore no-explicit-any
 type Db = any;
@@ -17,9 +18,13 @@ export type ToolContext = {
   agentDb: Db;
   // The text a memory may come from: "message" (the user's latest message) or an attachment id.
   source: (from: string) => Promise<SourceText | null>;
+  // Records what the model says it used; returns the text the model reads back.
+  cite: (input: Record<string, unknown>) => Promise<string>;
+  // Set on a regenerated reply whose earlier attempt already proposed memories: no second write.
+  savesBlocked?: string | null;
 };
 
-export type ToolOutcome = { content: string; isError: boolean; memories?: Json };
+export type ToolOutcome = { content: string; isError: boolean; memories?: Json; candidates?: Ids };
 
 const CONFIDENCE = ["uncertain", "inferred", "confirmed"];
 
@@ -28,6 +33,9 @@ function ok(payload: unknown): ToolOutcome {
 }
 function fail(message: string): ToolOutcome {
   return { content: message, isError: true };
+}
+function read(tool: string, input: Record<string, unknown>, payload: unknown): ToolOutcome {
+  return { ...ok(payload), candidates: candidatesFrom(tool, input, payload) };
 }
 
 // Builds the propose source from server-held text. The model never supplies the body itself, so a
@@ -51,16 +59,19 @@ export async function runTool(ctx: ToolContext, name: string, input: Record<stri
     switch (name) {
       case "search_memories":
         if (typeof input.query !== "string" || !input.query.trim()) return fail("query is required");
-        return ok(await searchMemories(ctx.agentDb, input as { query: string }));
+        return read(name, input, await searchMemories(ctx.agentDb, input as { query: string }));
       case "get_entity":
         if (typeof input.ref !== "string" || !input.ref.trim()) return fail("ref is required");
-        return ok(await getEntity(ctx.agentDb, input.ref, input.depth ?? "brief"));
+        return read(name, input, await getEntity(ctx.agentDb, input.ref, input.depth ?? "brief"));
       case "memory_history":
         if (typeof input.claim_id !== "string") return fail("claim_id is required");
-        return ok(await claimHistory(ctx.agentDb, input.claim_id));
+        return read(name, input, await claimHistory(ctx.agentDb, input.claim_id));
       case "open_questions":
-        return ok(await openQuestions(ctx.agentDb, input.limit ?? 10));
+        return read(name, input, await openQuestions(ctx.agentDb, input.limit ?? 10));
+      case "cite":
+        return ok(await ctx.cite(input));
       case "save_memories": {
+        if (ctx.savesBlocked) return fail(ctx.savesBlocked);
         if (typeof input.from !== "string") return fail("from is required: \"message\" or an attachment id");
         if (!Array.isArray(input.ops) || input.ops.length === 0) return fail("ops must be a non-empty list");
         if (input.ops.length > 20) return fail("at most 20 ops per call");

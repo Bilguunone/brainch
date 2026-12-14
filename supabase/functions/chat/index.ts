@@ -2,11 +2,14 @@
 // answers from the user's memories and proposes new ones. Server-sent events; contract in
 // docs/chat-api.md.
 //
-// Two database sessions, both the user's own token:
-//   userDb  - plain session: conversations, messages, attachments, @-mentioned memories.
+// Three database sessions:
+//   userDb  - the user's own token: conversations, the turn lock, attachments the user picks,
+//             request-id lookups. Row-level security keeps every read to the caller's own rows.
 //   agentDb - same token plus `x-brainch-agent: chat`, which the SQL treats as an agent: Shared
-//             memories only, writes go to the Inbox unless Auto-add is on. Every memory tool
-//             call goes through this one.
+//             memories only, writes go to the Inbox unless Auto-add is on. Every memory tool call
+//             and every citation check goes through this one.
+//   adminDb - service role, only for chat rows in a conversation userDb has already shown to be the
+//             caller's: storing messages and reading the raw transcript, which clients can't read.
 
 import Anthropic from "npm:@anthropic-ai/sdk@1.20.0";
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -18,13 +21,22 @@ import {
 import {
   answerText, chatTools, echoContent, historyMessages, sealTurn, SYSTEM_PROMPT, toolLabel, userContent,
 } from "./prompt.ts";
+import {
+  type Action, addCitations, buildActions, candidatesFrom, emptyIds, emptyRefs, type Ids, memoriesEvent, mergeIds,
+  pendingCount, type References, requestedCitations,
+} from "./references.ts";
+import { ERROR_MESSAGES, replayEvents, sse as sseText } from "./replay.ts";
+import { canRegenerate, type ChatRequest, isUuid, parseRequest, planSeen, RequestError, savesBlockedNote } from "./request.ts";
 import { runTool, type SourceText } from "./tools.ts";
 
 type MessageParam = Anthropic.Beta.BetaMessageParam;
 type ToolResult = Anthropic.Beta.BetaToolResultBlockParam;
+// deno-lint-ignore no-explicit-any
+type Db = any;
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
+const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 const ANTHROPIC_API_KEY = Deno.env.get("ANTHROPIC_API_KEY");
 const MODEL = Deno.env.get("BRAINCH_CHAT_MODEL") ?? "claude-opus-5-5";
 const EFFORT = (Deno.env.get("BRAINCH_CHAT_EFFORT") ?? "low") as "low" | "medium" | "high";
@@ -35,22 +47,24 @@ const TURN_LOCK_S = 180;
 const LIMITS_PER_USER: [string, number, number][] = [["chat", 10, 60], ["chat:day", 300, 86_400]];
 // Server-side refusal fallback ("default" routes by refusal category). Only some models take it.
 const FALLBACKS = /^claude-(opus-5|fable-5|sonnet-5-5)/.test(MODEL);
+const LIVE = ["active", "pending"];
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, content-type, apikey, x-client-info",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+const SSE_HEADERS = { ...CORS, "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" };
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 }
-function fail(status: number, code: string, message: string) {
-  return json({ error: { code, message } }, status);
+function fail(status: number, code: string, message: string, extra: Record<string, unknown> = {}) {
+  return json({ error: { code, message, ...extra } }, status);
 }
-
-function sse(name: string, data: unknown) {
-  return new TextEncoder().encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+function serverError(where: string, e: unknown) {
+  console.error(where, (e as Error)?.message ?? e);
+  return isAuthError(e as Json) ? fail(401, "unauthorized", "Sign in again") : fail(500, "server_error", "Something went wrong. Try again.");
 }
 
 function client(auth: string, agent: boolean) {
@@ -59,6 +73,9 @@ function client(auth: string, agent: boolean) {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
+function adminClient() {
+  return createClient(SUPABASE_URL, SERVICE_ROLE_KEY!, { auth: { persistSession: false, autoRefreshToken: false } });
+}
 
 function titleFrom(message: string, atts: ResolvedAttachment[]) {
   const t = message.replace(/\s+/g, " ").trim() || atts.find((a) => a.title)?.title || "New chat";
@@ -66,6 +83,72 @@ function titleFrom(message: string, atts: ResolvedAttachment[]) {
 }
 
 type Usage = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number };
+type Conv = { id: string; title: string; owner_id: string };
+type TranscriptRow = {
+  id: string; seq: number; role: "user" | "assistant"; text: string; api_json: string; retrieved: Ids;
+  wrote: Json[]; memories: Json[]; attachments: Json[]; replaced_by: string | null;
+};
+const REPLY_COLUMNS = "id,seq,conversation_id,role,text,status,tools,memories,usage,error_code,request_id,references,actions,reply_to";
+
+// ---------------------------------------------------------------------------
+// A request id seen before: replay, wait, resume or refuse. Never a second write.
+// ---------------------------------------------------------------------------
+
+type Seen =
+  | { kind: "none" }
+  | { kind: "respond"; response: Response }
+  | { kind: "resume"; userRowId: string; conversationId: string };
+
+async function lookupRequest(userDb: Db, req: ChatRequest): Promise<Seen> {
+  if (!req.requestId) return { kind: "none" };
+  const { data: row, error } = await userDb.from("chat_messages").select(REPLY_COLUMNS).eq("request_id", req.requestId).maybeSingle();
+  if (error) throw error;
+  if (!row) return { kind: "none" };
+
+  let user = row;
+  let reply = row.role === "assistant" ? row : null;
+  if (row.role === "assistant") {
+    const { data } = await userDb.from("chat_messages").select("id,attachments,request_id").eq("id", row.reply_to).maybeSingle();
+    user = data ?? { id: row.reply_to, attachments: [], request_id: null };
+  } else {
+    const { data } = await userDb.from("chat_messages").select(REPLY_COLUMNS).eq("conversation_id", row.conversation_id)
+      .eq("role", "assistant").gt("seq", row.seq).is("replaced_by", null).order("seq").limit(1);
+    reply = data?.[0] ?? null;
+  }
+  const { data: conv } = await userDb.from("chat_conversations").select("id,title,busy_until").eq("id", row.conversation_id).maybeSingle();
+  const busy = !!conv?.busy_until && new Date(conv.busy_until).getTime() > Date.now();
+
+  const plan = planSeen({
+    conversationMatches: !req.conversationId || req.conversationId === row.conversation_id,
+    hasReply: !!reply,
+    busy,
+  });
+  const ids = { conversation_id: row.conversation_id, user_message_id: user.id };
+  switch (plan) {
+    case "conflict":
+      return { kind: "respond", response: fail(409, "request_id_conflict", "That request_id was used in another conversation") };
+    case "in_progress":
+      return { kind: "respond", response: fail(409, "in_progress", "Still answering this request. Read the conversation or retry in a moment.", ids) };
+    case "replay": {
+      const [{ data: refs }, { data: actions }] = await Promise.all([
+        userDb.rpc("chat_live_references", { p_conversation: row.conversation_id, p_refs: reply.references }),
+        userDb.rpc("chat_live_actions", { p_actions: reply.actions }),
+      ]);
+      const events = replayEvents(
+        { id: row.conversation_id, title: conv?.title ?? "" },
+        { id: user.id, request_id: user.request_id ?? null, attachments: user.attachments },
+        { ...reply, tools: reply.tools ?? [], memories: reply.memories ?? [] },
+        refs ?? emptyRefs(),
+        actions ?? [],
+      );
+      return { kind: "respond", response: new Response(events.map(([n, d]) => sseText(n, d)).join(""), { headers: SSE_HEADERS }) };
+    }
+    case "resume":
+      if (row.role !== "user") return { kind: "respond", response: fail(409, "in_progress", "Still answering this request.", ids) };
+      return { kind: "resume", userRowId: row.id, conversationId: row.conversation_id };
+  }
+  return { kind: "none" };
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
@@ -73,7 +156,7 @@ Deno.serve(async (req) => {
 
   const auth = req.headers.get("Authorization") ?? "";
   if (!/^Bearer\s+\S+/i.test(auth)) return fail(401, "unauthorized", "Sign in first");
-  if (!ANTHROPIC_API_KEY) return fail(503, "not_configured", "Chat isn't set up on this server yet");
+  if (!ANTHROPIC_API_KEY || !SERVICE_ROLE_KEY) return fail(503, "not_configured", "Chat isn't set up on this server yet");
 
   // ----- input --------------------------------------------------------------
   let body: Record<string, unknown>;
@@ -82,24 +165,32 @@ Deno.serve(async (req) => {
   } catch {
     return fail(400, "bad_request", "Body must be JSON");
   }
-  const message = typeof body.message === "string" ? body.message.trim() : "";
-  if (message.length > LIMITS.message) return fail(400, "message_too_long", `Messages can be up to ${LIMITS.message} characters`);
-  let appAtts;
+  let input: ChatRequest;
+  let appAtts: AppAttachment[] = [];
   try {
-    appAtts = parseAttachments(body.attachments);
+    input = parseRequest(body, LIMITS.message);
+    if (!input.regenerate) appAtts = parseAttachments(body.attachments);
   } catch (e) {
-    return fail(400, (e as InputError).code ?? "bad_attachment", (e as Error).message);
+    return fail(400, (e as RequestError | InputError).code ?? "bad_request", (e as Error).message);
   }
-  if (!message && appAtts.length === 0) return fail(400, "empty_message", "Write something or attach something");
-  const conversationId = body.conversation_id ?? null;
-  if (conversationId !== null && (typeof conversationId !== "string" || !/^[0-9a-f-]{36}$/i.test(conversationId))) {
-    return fail(400, "bad_request", "conversation_id must be a uuid");
-  }
+  if (!input.regenerate && !input.message && appAtts.length === 0) return fail(400, "empty_message", "Write something or attach something");
 
   const userDb = client(auth, false);
   const agentDb = client(auth, true);
+  const adminDb = adminClient();
 
-  // ----- limits, conversation, turn lock -------------------------------------
+  // ----- a request id seen before (free: no rate limit, no model call) -------
+  let seen: Seen;
+  try {
+    seen = await lookupRequest(userDb, input);
+  } catch (e) {
+    return serverError("lookup", e);
+  }
+  if (seen.kind === "respond") return seen.response;
+  const resumeOf = seen.kind === "resume" ? seen.userRowId : null;
+  const conversationId = seen.kind === "resume" ? seen.conversationId : input.conversationId;
+
+  // ----- limits, conversation -----------------------------------------------
   try {
     const over = await takeLimits(userDb, LIMITS_PER_USER);
     if (over) {
@@ -110,30 +201,31 @@ Deno.serve(async (req) => {
     throw e;
   }
 
-  let conv: { id: string; title: string };
+  let conv: Conv | null = null;
   if (conversationId) {
-    const { data, error } = await userDb.from("chat_conversations").select("id,title").eq("id", conversationId).maybeSingle();
-    if (error) return isAuthError(error) ? fail(401, "unauthorized", "Sign in again") : fail(500, "server_error", error.message);
+    const { data, error } = await userDb.from("chat_conversations").select("id,title,owner_id").eq("id", conversationId).maybeSingle();
+    if (error) return serverError("conversation", error);
     if (!data) return fail(404, "not_found", "No such conversation");
     conv = data;
-  } else {
-    conv = { id: crypto.randomUUID(), title: "" }; // created below, once attachments resolve
   }
 
-  // ----- attachments ---------------------------------------------------------
+  // ----- attachments (new messages only) -------------------------------------
   const resolved: ResolvedAttachment[] = [];
+  const attachmentCandidates = emptyIds();
   try {
     for (const a of appAtts) {
       if (a.type === "memory") {
         const { data } = await userDb.from("claims")
-          .select("id,text,sensitivity,status,entity:entities!claims_entity_id_fkey(name)")
-          .eq("id", a.id).in("status", ["active", "pending"]).maybeSingle();
+          .select("id,entity_id,text,sensitivity,status,entity:entities!claims_entity_id_fkey(name)")
+          .eq("id", a.id).in("status", LIVE).maybeSingle();
         if (!data) throw new InputError("attachment_not_found", "That memory isn't there anymore");
         resolved.push(resolveMemory(data));
+        mergeIds(attachmentCandidates, { claims: [data.id], entities: [data.entity_id] });
       } else if (a.type === "topic") {
         const { data, error } = await agentDb.rpc("get_entity", { p_ref: a.id, p_depth: "brief" });
-        if (error || !data) throw new InputError("attachment_not_found", "That topic is Private or gone, so it can't be attached");
+        if (error || !data?.found) throw new InputError("attachment_not_found", "That topic is Private or gone, so it can't be attached");
         resolved.push(resolveTopic(a.id, data));
+        mergeIds(attachmentCandidates, candidatesFrom("get_entity", {}, data));
       } else if (a.type === "source") {
         const { data } = await userDb.from("sources").select("id,title,body,kind,sensitivity").eq("id", a.id).maybeSingle();
         if (!data) throw new InputError("attachment_not_found", "That source isn't there anymore");
@@ -147,64 +239,116 @@ Deno.serve(async (req) => {
     throw e;
   }
 
-  if (!conversationId) {
-    conv.title = titleFrom(message, resolved);
-    const { error } = await userDb.from("chat_conversations").insert({ id: conv.id, title: conv.title });
-    if (error) return isAuthError(error) ? fail(401, "unauthorized", "Sign in again") : fail(500, "server_error", error.message);
+  if (!conv) {
+    // A new conversation takes the request id as its id, so a duplicate first send can't make two.
+    const id = input.requestId ?? crypto.randomUUID();
+    const { data, error } = await userDb.from("chat_conversations").insert({ id, title: titleFrom(input.message, resolved) })
+      .select("id,title,owner_id").single();
+    if (error?.code === "23505") {
+      const { data: mine } = await userDb.from("chat_conversations").select("id,title,owner_id").eq("id", id).maybeSingle();
+      if (!mine) return fail(409, "request_id_conflict", "That request_id can't be used. Send a new one.");
+      conv = mine;
+    } else if (error) {
+      return serverError("create conversation", error);
+    } else {
+      conv = data;
+    }
   }
+  const c = conv!;
 
-  const { data: claimed, error: claimErr } = await userDb.rpc("chat_claim_turn", { p_conversation: conv.id, p_seconds: TURN_LOCK_S });
-  if (claimErr) return fail(500, "server_error", claimErr.message);
-  if (!claimed) return fail(409, "busy", "Still answering the last message in this conversation");
-  const release = () => userDb.rpc("chat_release_turn", { p_conversation: conv.id }).then(() => {}, () => {});
-
-  // ----- history + this user turn --------------------------------------------
-  const { data: rows, error: histErr } = await userDb.from("chat_messages").select("role,api_json")
-    .eq("conversation_id", conv.id).order("seq").limit(MAX_HISTORY_ROWS + 1);
-  if (histErr) {
+  // ----- turn lock -----------------------------------------------------------
+  const { data: claimed, error: claimErr } = await userDb.rpc("chat_claim_turn", { p_conversation: c.id, p_seconds: TURN_LOCK_S });
+  if (claimErr) return serverError("claim", claimErr);
+  if (!claimed) {
+    if (input.requestId) {
+      const again = await lookupRequest(userDb, input).catch(() => ({ kind: "none" }) as Seen);
+      if (again.kind === "respond") return again.response;
+    }
+    return fail(409, "busy", "Still answering the last message in this conversation");
+  }
+  const release = () => userDb.rpc("chat_release_turn", { p_conversation: c.id }).then(() => {}, () => {});
+  const bail = async (res: Response) => {
     await release();
-    return fail(500, "server_error", histErr.message);
-  }
-  if (rows.length >= MAX_HISTORY_ROWS) {
-    await release();
-    return fail(409, "conversation_full", "This conversation is full. Start a new one.");
-  }
+    return res;
+  };
 
-  const userMessageId = crypto.randomUUID();
-  const attIds: string[] = resolved.map(() => crypto.randomUUID());
-  const today = new Date().toISOString().slice(0, 10);
-  const content = userContent(message, resolved.map((a, i) => attachmentBlock(attIds[i], a)), today);
-  const shownAtts = resolved.map((a, i) => ({ id: attIds[i], type: a.type, title: a.title, ref_id: a.ref_id, private: a.sensitivity !== "normal" }));
+  // ----- transcript (service role: clients can't read api_json) ---------------
+  const { data: allRows, error: histErr } = await adminDb.from("chat_messages")
+    .select("id,seq,role,text,api_json,retrieved,wrote,memories,attachments,replaced_by")
+    .eq("conversation_id", c.id).eq("owner_id", c.owner_id).order("seq").limit(MAX_HISTORY_ROWS * 2);
+  if (histErr) return bail(serverError("history", histErr));
+  const rows = (allRows as TranscriptRow[]).filter((r) => !r.replaced_by);
+  const latestUser = rows.filter((r) => r.role === "user").at(-1) ?? null;
 
-  {
-    const { error } = await userDb.from("chat_messages").insert({
-      id: userMessageId, conversation_id: conv.id, role: "user", text: message,
-      api_json: JSON.stringify(content), attachments: shownAtts,
+  // What this turn answers: a new message, a stored message whose reply never landed (resume), or
+  // the latest message again (regenerate).
+  let userMessageId: string;
+  let message: string;
+  let content: unknown;
+  let shownAtts: Json[];
+  let historyRows: TranscriptRow[];
+  let alreadyWrote: Json[] = [];
+  let replaces: string | null = null;
+  const targetId = input.regenerate ?? resumeOf;
+
+  if (targetId) {
+    const target = rows.find((r) => r.id === targetId && r.role === "user");
+    if (!target) return bail(fail(404, "not_found", "No such message in this conversation"));
+    if (!canRegenerate(target.seq, latestUser?.seq ?? null)) {
+      return bail(fail(409, "not_latest", "Only the latest message can be answered again"));
+    }
+    const oldReply = rows.filter((r) => r.role === "assistant" && r.seq > target.seq).at(-1) ?? null;
+    if (input.regenerate) replaces = oldReply?.id ?? null;
+    else if (oldReply) return bail(fail(409, "in_progress", "This request was already answered. Retry to get it.")); // raced a replay
+    userMessageId = target.id;
+    message = target.text;
+    content = JSON.parse(target.api_json);
+    shownAtts = target.attachments ?? [];
+    historyRows = rows.filter((r) => r.seq < target.seq);
+    // Legacy rows have no `wrote`; their reply's memories say the same thing.
+    alreadyWrote = (target.wrote?.length ? target.wrote : oldReply?.memories) ?? [];
+    mergeIds(attachmentCandidates, target.retrieved ?? emptyIds());
+  } else {
+    if (rows.length >= MAX_HISTORY_ROWS) return bail(fail(409, "conversation_full", "This conversation is full. Start a new one."));
+    userMessageId = crypto.randomUUID();
+    message = input.message;
+    const attIds = resolved.map(() => crypto.randomUUID());
+    const today = new Date().toISOString().slice(0, 10);
+    content = userContent(message, resolved.map((a, i) => attachmentBlock(attIds[i], a)), today);
+    shownAtts = resolved.map((a, i) => ({ id: attIds[i], type: a.type, title: a.title, ref_id: a.ref_id, private: a.sensitivity !== "normal" }));
+    historyRows = rows;
+
+    const { error } = await adminDb.from("chat_messages").insert({
+      id: userMessageId, conversation_id: c.id, owner_id: c.owner_id, role: "user", text: message,
+      api_json: JSON.stringify(content), attachments: shownAtts, request_id: input.requestId, retrieved: attachmentCandidates,
     });
-    if (!error && resolved.length) {
-      const { error: e2 } = await userDb.from("chat_attachments").insert(resolved.map((a, i) => ({
-        id: attIds[i], conversation_id: conv.id, message_id: userMessageId, type: a.type, ref_id: a.ref_id,
+    if (error?.code === "23505" && input.requestId) {
+      await release();
+      const again = await lookupRequest(userDb, input).catch(() => ({ kind: "none" }) as Seen);
+      return again.kind === "respond" ? again.response : fail(409, "in_progress", "Still answering this request.");
+    }
+    if (error) return bail(serverError("save message", error));
+    if (resolved.length) {
+      const { error: e2 } = await adminDb.from("chat_attachments").insert(resolved.map((a, i) => ({
+        id: attIds[i], owner_id: c.owner_id, conversation_id: c.id, message_id: userMessageId, type: a.type, ref_id: a.ref_id,
         title: a.title, url: a.url, provider: a.provider, summary: a.summary, body: a.body, sensitivity: a.sensitivity,
       })));
-      if (e2) {
-        await release();
-        return fail(500, "server_error", e2.message);
-      }
-    }
-    if (error) {
-      await release();
-      return fail(500, "server_error", error.message);
+      if (e2) return bail(serverError("save attachments", e2));
     }
   }
 
-  // What save_memories may quote: the latest message, or any attachment in this conversation.
+  // Retrieval candidates: everything earlier turns looked up or attached, plus this message's
+  // attachments. Tool results this turn add to it. Citations must come from this set.
+  const candidates = emptyIds();
+  for (const r of historyRows) mergeIds(candidates, r.retrieved ?? emptyIds());
+  mergeIds(candidates, attachmentCandidates);
+
+  // What save_memories may quote: this message, or any attachment in this conversation.
   const sourceFor = async (from: string): Promise<SourceText | null> => {
     if (from === "message") return message ? { body: message, title: null, kind: "chat", floor: "normal" } : null;
-    const i = attIds.indexOf(from);
-    if (i >= 0) return { body: resolved[i].body, title: resolved[i].title, kind: resolved[i].source_kind, floor: resolved[i].sensitivity };
-    if (!/^[0-9a-f-]{36}$/i.test(from)) return null;
-    const { data } = await userDb.from("chat_attachments").select("type,title,body,sensitivity")
-      .eq("id", from).eq("conversation_id", conv.id).maybeSingle();
+    if (!isUuid(from)) return null;
+    const { data } = await adminDb.from("chat_attachments").select("type,title,body,sensitivity")
+      .eq("id", from).eq("conversation_id", c.id).eq("owner_id", c.owner_id).maybeSingle();
     if (!data) return null;
     const kind = ({ link: "url", file: "file", photo: "file", connector: "import" } as Record<string, string>)[data.type] ?? "chat";
     return { body: data.body, title: data.title, kind, floor: data.sensitivity as Sensitivity };
@@ -214,11 +358,10 @@ Deno.serve(async (req) => {
   try {
     tools = chatTools(await predicates(agentDb));
   } catch (e) {
-    await release();
-    return isAuthError(e as Json) ? fail(401, "unauthorized", "Sign in again") : fail(500, "server_error", (e as Error).message);
+    return bail(serverError("predicates", e));
   }
 
-  const history = historyMessages(rows);
+  const history = historyMessages(historyRows);
   const anthropic = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
   const abort = new AbortController();
   req.signal.addEventListener("abort", () => abort.abort());
@@ -227,24 +370,72 @@ Deno.serve(async (req) => {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       let open = true;
+      const enc = new TextEncoder();
       const send = (name: string, data: unknown) => {
         if (!open) return;
         try {
-          controller.enqueue(sse(name, data));
+          controller.enqueue(enc.encode(sseText(name, data)));
         } catch {
           open = false;
         }
       };
 
       const turn: MessageParam[] = [];
-      const toolLog: { name: string; label: string; ok: boolean }[] = [];
+      const toolLog: { id: string; name: string; label: string; ok: boolean }[] = [];
       const memories: Json[] = [];
+      const wrote: Json[] = [...alreadyWrote];
+      const retrieved = emptyIds(); // this turn's tool results
+      const refs: References = emptyRefs();
+      const names = new Map<string, string>();
+      const openTopics: string[] = [];
       const usage: Usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
       let status: "complete" | "stopped" | "error" = "complete";
       let errorOut: { code: string; message: string } | null = null;
       let servedBy = MODEL;
 
-      send("start", { conversation_id: conv.id, title: conv.title, user_message_id: userMessageId, attachments: shownAtts });
+      // The model names what it used; only ids it was shown, and that the chat agent may still read
+      // (or the exact memory the user attached), become references.
+      const cite = async (raw: Record<string, unknown>): Promise<string> => {
+        const want = requestedCitations(raw, candidates);
+        const found = new Map<string, { id: string; entity_id: string }>();
+        if (want.claims.length) {
+          const { data: shared } = await agentDb.from("claims").select("id,entity_id").in("id", want.claims).in("status", LIVE);
+          for (const x of shared ?? []) found.set(x.id, x);
+          const rest = want.claims.filter((id) => !found.has(id));
+          if (rest.length) {
+            const { data: att } = await userDb.from("chat_attachments").select("ref_id")
+              .eq("conversation_id", c.id).eq("type", "memory").in("ref_id", rest);
+            const attached = (att ?? []).map((a: { ref_id: string }) => a.ref_id);
+            if (attached.length) {
+              const { data: mine } = await userDb.from("claims").select("id,entity_id").in("id", attached).in("status", LIVE);
+              for (const x of mine ?? []) found.set(x.id, x);
+            }
+          }
+        }
+        const claims = want.claims.filter((id) => found.has(id)).map((id) => found.get(id)!);
+        const entityIds = [...new Set([...want.entities, ...claims.map((x) => x.entity_id)])];
+        const visible = new Set<string>();
+        if (entityIds.length) {
+          const { data: ents } = await agentDb.from("entities").select("id,name").in("id", entityIds).is("merged_into", null);
+          for (const e of ents ?? []) {
+            visible.add(e.id);
+            names.set(e.id, e.name);
+          }
+        }
+        addCitations(refs, claims, want.entities, visible);
+        for (const t of Array.isArray(raw.open_topics) ? raw.open_topics : []) {
+          if (isUuid(t) && !openTopics.includes(t.toLowerCase())) openTopics.push(t.toLowerCase());
+        }
+        send("references", refs);
+        const dropped = want.rejected + (want.claims.length - claims.length) + (want.entities.length - want.entities.filter((e) => visible.has(e)).length);
+        return `Cited ${claims.length} ${claims.length === 1 ? "memory" : "memories"}.` +
+          (dropped > 0 ? ` ${dropped} id${dropped === 1 ? " was" : "s were"} not from your lookups or not readable, and ${dropped === 1 ? "was" : "were"} left out.` : "");
+      };
+
+      send("start", {
+        conversation_id: c.id, title: c.title, user_message_id: userMessageId, attachments: shownAtts,
+        request_id: input.requestId, ...(replaces ? { replaces } : {}),
+      });
 
       try {
         for (let step = 0; step < MAX_STEPS; step++) {
@@ -254,7 +445,7 @@ Deno.serve(async (req) => {
             max_tokens: 16_000,
             system: SYSTEM_PROMPT,
             tools,
-            messages: [...history, { role: "user", content }, ...turn],
+            messages: [...history, { role: "user", content: content as Anthropic.Beta.BetaContentBlockParam[] }, ...turn],
             thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
             output_config: { effort: EFFORT },
             cache_control: { type: "ephemeral" },
@@ -284,7 +475,7 @@ Deno.serve(async (req) => {
 
           if (msg.stop_reason === "refusal") {
             status = "error";
-            errorOut = { code: "refused", message: "Claude declined to answer that." };
+            errorOut = { code: "refused", message: ERROR_MESSAGES.refused };
             break;
           }
           const calls = echoed.filter((b) => b.type === "tool_use") as Anthropic.Beta.BetaToolUseBlock[];
@@ -294,15 +485,29 @@ Deno.serve(async (req) => {
 
           const results: ToolResult[] = [];
           for (const call of calls) {
-            const input = (call.input ?? {}) as Record<string, unknown>;
-            const label = toolLabel(call.name, input);
-            send("tool", { id: call.id, name: call.name, label, state: "running" });
-            const out = await runTool({ agentDb, source: sourceFor }, call.name, input);
-            toolLog.push({ name: call.name, label, ok: !out.isError });
-            send("tool", { id: call.id, name: call.name, label, state: out.isError ? "error" : "done" });
+            const args = (call.input ?? {}) as Record<string, unknown>;
+            const label = toolLabel(call.name, args);
+            const quiet = call.name === "cite"; // bookkeeping, not something to show
+            if (!quiet) send("tool", { id: call.id, name: call.name, label, state: "running" });
+            const out = await runTool({
+              agentDb, source: sourceFor, cite,
+              savesBlocked: savesBlockedNote(alreadyWrote.length), // earlier attempts only
+            }, call.name, args);
+            if (!quiet) {
+              toolLog.push({ id: call.id, name: call.name, label, ok: !out.isError });
+              send("tool", { id: call.id, name: call.name, label, state: out.isError ? "error" : "done" });
+            }
+            if (out.candidates) {
+              mergeIds(retrieved, out.candidates);
+              mergeIds(candidates, out.candidates);
+            }
             if (out.memories) {
-              memories.push(out.memories);
-              send("memories", out.memories);
+              const ev = memoriesEvent(out.memories);
+              memories.push(ev);
+              wrote.push(ev);
+              send("memories", ev);
+              // recorded on the message right away, so a retry or regenerate can't save it twice
+              await adminDb.from("chat_messages").update({ wrote }).eq("id", userMessageId);
             }
             results.push({ type: "tool_result", tool_use_id: call.id, content: out.content, is_error: out.isError || undefined });
           }
@@ -313,36 +518,48 @@ Deno.serve(async (req) => {
           status = "stopped";
         } else if (e instanceof AuthError) {
           status = "error";
-          errorOut = { code: "unauthorized", message: "Sign in again" };
+          errorOut = { code: "unauthorized", message: ERROR_MESSAGES.unauthorized };
         } else if (e instanceof Anthropic.RateLimitError) {
           status = "error";
-          errorOut = { code: "model_busy", message: "Claude is busy right now. Try again in a minute." };
+          errorOut = { code: "model_busy", message: ERROR_MESSAGES.model_busy };
         } else if (e instanceof Anthropic.APIError) {
           status = "error";
-          errorOut = { code: "model_error", message: "Claude couldn't answer. Try again." };
+          errorOut = { code: "model_error", message: ERROR_MESSAGES.model_error };
           console.error("anthropic", e.status, e.message);
         } else {
           status = "error";
-          errorOut = { code: "server_error", message: "Something went wrong. Try again." };
+          errorOut = { code: "server_error", message: ERROR_MESSAGES.server_error };
           console.error(e);
         }
       }
 
+      const actions: Action[] = buildActions(openTopics, refs, names, pendingCount(memories as ReturnType<typeof memoriesEvent>[]));
       sealTurn(turn);
-      let assistantId: string | null = null;
-      if (turn.length) {
-        assistantId = crypto.randomUUID();
-        const { error } = await userDb.from("chat_messages").insert({
-          id: assistantId, conversation_id: conv.id, role: "assistant", text: answerText(turn),
+      // Always stored, even empty: a retry with the same request id then replays it instead of
+      // answering again.
+      let assistantId: string | null = crypto.randomUUID();
+      {
+        // A regenerate that didn't finish keeps the earlier reply on screen: the failed attempt is
+        // stored (so its request id replays) but hidden behind the reply it tried to replace.
+        const keepOld = !!replaces && status !== "complete";
+        const { error } = await adminDb.from("chat_messages").insert({
+          id: assistantId, conversation_id: c.id, owner_id: c.owner_id, role: "assistant", text: answerText(turn),
           api_json: JSON.stringify(turn), tools: toolLog, memories, status, model: servedBy, usage,
+          reply_to: userMessageId, request_id: input.regenerate ? input.requestId : null,
+          references: refs, retrieved, actions, error_code: errorOut?.code ?? null,
+          replaced_by: keepOld ? replaces : null,
         });
         if (error) {
           console.error("save assistant", error.message);
           assistantId = null;
+        } else if (replaces && !keepOld) {
+          await adminDb.from("chat_messages").update({ replaced_by: assistantId }).eq("id", replaces);
         }
       }
       await release();
 
+      send("references", refs);
+      send("actions", { actions });
       if (errorOut) send("error", errorOut);
       send("done", { assistant_message_id: assistantId, status, usage });
       if (open) {
@@ -356,7 +573,5 @@ Deno.serve(async (req) => {
     },
   });
 
-  return new Response(stream, {
-    headers: { ...CORS, "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" },
-  });
+  return new Response(stream, { headers: SSE_HEADERS });
 });

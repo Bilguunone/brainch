@@ -1,0 +1,21 @@
+event: start
+data: {"conversation_id":"0d0a3c1e-5b7a-4f43-9a51-6f0c2b1e9a01","title":"What is Wren building?","user_message_id":"11111111-2222-4333-8444-000000000101","attachments":[],"request_id":"11111111-2222-4333-8444-000000000102"}
+
+event: tool
+data: {"id":"toolu_03A","name":"search_memories","label":"Searching memories","state":"running"}
+
+event: tool
+data: {"id":"toolu_03A","name":"search_memories","label":"Searching memories","state":"done"}
+
+event: text
+data: {"delta":"I don't have anything about Wren's dog yet."}
+
+event: references
+data: {"entities":[],"claims":[]}
+
+event: actions
+data: {"actions":[]}
+
+event: done
+data: {"assistant_message_id":"11111111-2222-4333-8444-000000000103","status":"complete","usage":{"input_tokens":8,"output_tokens":60,"cache_read_input_tokens":5600,"cache_creation_input_tokens":0}}
+

@@ -28,4 +28,4 @@ jobs:
         with:
           deno-version: v2.x
       - run: deno check supabase/functions/mcp/index.ts supabase/functions/chat/index.ts
-      - run: deno test supabase/functions/chat/
+      - run: deno test --allow-read supabase/functions/chat/

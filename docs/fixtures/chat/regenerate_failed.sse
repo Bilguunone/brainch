@@ -1,0 +1,15 @@
+event: start
+data: {"conversation_id":"0d0a3c1e-5b7a-4f43-9a51-6f0c2b1e9a01","title":"What is Wren building?","user_message_id":"7f3c9b2a-1d4e-4c6b-8a2f-3e5d7c9b1a02","attachments":[],"request_id":"11111111-2222-4333-8444-000000000601","replaces":"e5c9a1b3-7f6d-4ea0-8a5b-9d1f3c6e8a31"}
+
+event: references
+data: {"entities":[],"claims":[]}
+
+event: actions
+data: {"actions":[]}
+
+event: error
+data: {"code":"model_busy","message":"Claude is busy right now. Try again in a minute."}
+
+event: done
+data: {"assistant_message_id":"11111111-2222-4333-8444-000000000602","status":"error","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
+

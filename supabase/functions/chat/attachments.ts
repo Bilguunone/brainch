@@ -18,6 +18,13 @@ export function stricter(a: Sensitivity, b: Sensitivity): Sensitivity {
   return RANK[a] > RANK[b] ? a : b;
 }
 
+// The strictest of a list of sensitivities from the database. Anything unrecognised counts as
+// intimate, so a surprise can only make a save more private.
+export function strictestOf(list: unknown): Sensitivity {
+  if (!Array.isArray(list)) return "normal";
+  return list.reduce<Sensitivity>((f, s: unknown) => stricter(f, isSensitivity(s) ? s : "intimate"), "normal");
+}
+
 export const LIMITS = {
   attachments: 8,
   summary: 4_000,

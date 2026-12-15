@@ -41,9 +41,13 @@ def session_start(event):
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}))
 
 
-def tool_calls(path):
-    """Tool names Claude called, in order."""
-    names = []
+NAG = "Before stopping: you changed files since you last logged work to Brainch."
+
+
+def events(path):
+    """What happened in the transcript, in order: "edit", "save" (log_work or save_session), or "nag"
+    (this hook already asked). A Bash `git commit` counts as an edit, since much work lands that way."""
+    seen = []
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -52,28 +56,43 @@ def tool_calls(path):
                 except ValueError:
                     continue
                 msg = row.get("message") or {}
+                attachment = row.get("attachment") or {}
+                if NAG in line and (
+                    (row.get("type") == "user" and isinstance(msg.get("content"), str))
+                    or attachment.get("type") == "hook_blocking_error"
+                ):
+                    seen.append("nag")
+                    continue
                 if row.get("type") != "assistant" or not isinstance(msg.get("content"), list):
                     continue
                 for block in msg["content"]:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        names.append(block.get("name") or "")
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    name = block.get("name") or ""
+                    command = (block.get("input") or {}).get("command") or ""
+                    if SAVE_TOOL.search(name):
+                        seen.append("save")
+                    elif name in EDIT_TOOLS or (name == "Bash" and "git commit" in str(command)):
+                        seen.append("edit")
     except OSError:
         pass
-    return names
+    return seen
 
 
 def stop(event):
     if event.get("stop_hook_active"):
         return  # already asked once this turn: never loop
-    names = tool_calls(event.get("transcript_path") or "")
-    last_save = max((i for i, n in enumerate(names) if SAVE_TOOL.search(n)), default=-1)
-    if not any(n in EDIT_TOOLS for n in names[last_save + 1:]):
+    seen = events(event.get("transcript_path") or "")
+    # Ask only about edits since the last save *or* the last time we asked. Otherwise a session whose
+    # connector can't log (or that declined) gets nagged after every single turn.
+    last = max((i for i, e in enumerate(seen) if e in ("save", "nag")), default=-1)
+    if "edit" not in seen[last + 1:]:
         return
     reason = (
-        "Before stopping: you changed files since you last logged work to Brainch. Call Brainch's log_work "
-        "with one short entry per meaningful change (what, and why), plus the repo, folder and git pointer. "
+        NAG + " Call Brainch's log_work "
+        "with one short entry per meaningful change (what, and why), plus the project name, repo, folder and git pointer. "
         "If this ends the working session, call save_session instead with the handoff (goal, state, next, open). "
-        "If the Brainch connector isn't available, just stop."
+        "If the Brainch connector or those tools aren't available, just stop: you won't be asked again for these edits."
     )
     print(json.dumps({"decision": "block", "reason": reason}))
 

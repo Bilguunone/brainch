@@ -1,0 +1,17 @@
+{
+  "description": "Brainch: resume on start, log before stopping, and allow Brainch's resume, log_work and save_session without a prompt",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/brainch-hook.py\"" }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/brainch-hook.py\"" }] }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*__(resume|log_work|save_session)",
+        "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/brainch-hook.py\"" }]
+      }
+    ]
+  }
+}

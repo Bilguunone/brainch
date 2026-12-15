@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "brainch",
+  "description": "Brainch for Claude Code",
+  "owner": { "name": "Bilguun Enkhbayar" },
+  "plugins": [
+    {
+      "name": "brainch",
+      "description": "Keeps your Brainch work log and handoff current from Claude Code: resume on start, log work before stopping, no permission prompts for those three calls.",
+      "source": "./plugins/brainch",
+      "category": "productivity"
+    }
+  ]
+}

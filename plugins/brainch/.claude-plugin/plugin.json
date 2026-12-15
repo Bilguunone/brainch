@@ -1,0 +1,7 @@
+{
+  "name": "brainch",
+  "version": "1.0.0",
+  "description": "Keeps your Brainch work log and handoff current from Claude Code: resume on start, log work before stopping, no permission prompts for those three calls.",
+  "author": { "name": "Bilguun Enkhbayar" },
+  "homepage": "https://github.com/Bilguunone/brainch"
+}

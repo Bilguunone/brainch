@@ -38,7 +38,7 @@ so later sessions find it from where they run.
 
 An MCP server can't make a model call it. What works, from strongest to weakest:
 
-1. **Claude Code hooks** (below): automatic.
+1. **The Claude Code plugin** (below): automatic.
 2. **The connector's own instructions**, which every app that supports MCP reads. They tell the
    model to resume, log, save and propose without being asked.
 3. **A line in your app's preferences or custom instructions**:
@@ -59,31 +59,27 @@ An MCP server can't make a model call it. What works, from strongest to weakest:
    For why-questions: what_changed before the effect started, and search several hypotheses at once.
    ```
 
-## Claude Code hook
+## Claude Code plugin
 
-`scripts/claude-code/brainch-hook.py` does two things:
+`plugins/brainch` is a Claude Code plugin with three hooks:
 
 - **SessionStart**: tells Claude the folder, git remote and branch, and to call `resume` first.
-- **Stop**: if Claude edited files since its last `log_work` or `save_session`, it asks Claude once to
-  log the work before stopping. It never loops and sends nothing itself; Claude makes the calls with
-  the connector it already has.
+- **Stop**: if Claude edited files (or ran `git commit`) since its last `log_work` or `save_session`,
+  it asks Claude once to log the work before stopping. It asks once per batch of edits, never loops,
+  and sends nothing itself; Claude makes the calls with the connector it already has.
+- **PreToolUse**: allows Brainch's `resume`, `log_work` and `save_session` without a permission prompt,
+  so the log isn't lost when nobody is there to click Allow. Every other tool keeps its normal rules.
 
-Install:
+Install, in Claude Code:
 
-```bash
-mkdir -p ~/.claude/hooks && cp scripts/claude-code/brainch-hook.py ~/.claude/hooks/
+```
+/plugin marketplace add Bilguunone/brainch
+/plugin install brainch@brainch
 ```
 
-Then add to `~/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/brainch-hook.py" }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "python3 ~/.claude/hooks/brainch-hook.py" }] }]
-  }
-}
-```
+The allow hook recognizes the connector as `claude_ai_Brainch` (a claude.ai connector) or `brainch`
+(added with `claude mcp add`). If your app names it differently, put that server name in the
+`BRAINCH_MCP_SERVERS` environment variable, comma-separated.
 
 The Stop hook costs one extra model step on turns that changed files.
 

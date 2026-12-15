@@ -39,7 +39,7 @@ Design doc: [Brainch memory engine v1](https://claude.ai/artifact/VnNm3RT76BtVhw
 | `supabase/migrations/…_accounts_and_limits.sql` | new-user setup, `delete_account`, the agent ceiling on project links, per-user rate limits |
 | `supabase/functions/mcp/` | the MCP server: memory tools (`search`, `get_entity`, `propose`, `history`, `open_questions`, `what_changed`) and project tools (`resume`, `log_work`, `save_session`, `project_doc`) ([docs/agents.md](docs/agents.md)) |
 | `supabase/migrations/…_projects_and_smart_retrieval.sql` | project items, locators, work log, handoffs, "affects" tags, `what_changed` ([docs/projects-api.md](docs/projects-api.md)) |
-| `scripts/claude-code/` | a Claude Code hook that keeps the work log and handoff current |
+| `plugins/brainch/` | a Claude Code plugin that keeps the work log and handoff current |
 | `supabase/migrations/…_chat.sql` | in-app chat: conversations, messages, attachments, and the chat agent's header that makes it an agent |
 | `supabase/functions/chat/` | the in-app chat agent: streams a reply from Claude, with the same memory tools as MCP ([docs/chat-api.md](docs/chat-api.md)) |
 | `supabase/functions/_shared/` | the memory, project and enrichment operations both functions use |

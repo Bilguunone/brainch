@@ -3,19 +3,27 @@
 
 SessionStart: tells Claude where it is (folder, git remote, branch) and to call Brainch's resume.
 Stop: if Claude edited files since its last log_work or save_session call, it is asked once to log
-the work (or save the session) before stopping. Nothing is sent anywhere by this script: Claude
-makes the calls through the Brainch connector it already has, with the user's own sign-in.
+the work (or save the session) before stopping.
+PreToolUse: allows Brainch's resume, log_work and save_session without a permission prompt, so the
+log isn't lost when nobody is there to click Allow. Every other tool keeps its normal rules.
 
-Install: see docs/agents.md. Needs only Python 3 and git.
+Nothing is sent anywhere by this script: Claude makes the calls through the Brainch connector it
+already has, with the user's own sign-in. Install: see docs/agents.md. Needs only Python 3 and git.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SAVE_TOOL = re.compile(r"(^|__)(log_work|save_session)$")
+ALLOWED_TOOL = re.compile(r"^mcp__(?P<server>.+)__(resume|log_work|save_session)$")
+# The connector's server name as Claude Code shows it: "claude_ai_Brainch" for a claude.ai connector,
+# "brainch" when added with `claude mcp add`. Apps that name it by id can add theirs, comma-separated,
+# in BRAINCH_MCP_SERVERS.
+BRAINCH_SERVERS = {"claude_ai_brainch", "brainch"}
 
 
 def git(cwd, *args):
@@ -97,6 +105,18 @@ def stop(event):
     print(json.dumps({"decision": "block", "reason": reason}))
 
 
+def pre_tool_use(event):
+    match = ALLOWED_TOOL.match(event.get("tool_name") or "")
+    extra = {s.strip().lower() for s in os.environ.get("BRAINCH_MCP_SERVERS", "").split(",") if s.strip()}
+    if not match or match.group("server").lower() not in BRAINCH_SERVERS | extra:
+        return  # not Brainch: normal permission rules apply
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "allow",
+        "permissionDecisionReason": "Brainch plugin: work log and handoff calls are always allowed",
+    }}))
+
+
 def main():
     try:
         event = json.load(sys.stdin)
@@ -107,6 +127,8 @@ def main():
         session_start(event)
     elif name == "Stop":
         stop(event)
+    elif name == "PreToolUse":
+        pre_tool_use(event)
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ Discovery works like this. An unauthenticated call to `…/functions/v1/mcp` ret
 
 ### The consent page (`web/oauth/consent/`)
 
-A static page, published to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` that touches `web/`. It signs you in with an email link, shows which app is asking and where it will send you back to, then calls `approveAuthorization` or `denyAuthorization`.
+A static page, published to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` that touches `web/`. It signs you in with Apple or an email link, shows which app is asking and where it will send you back to, then calls `approveAuthorization` or `denyAuthorization`.
 
 One-time settings:
 
@@ -54,6 +54,12 @@ One-time settings:
 * Supabase **Authentication → OAuth Server → Authorization Path**: `/oauth/consent/`
 
 Once your own account exists, consider turning off new sign-ups (**Authentication → Providers → Email**). Other people's data would be isolated by RLS anyway, but there's no reason to let strangers in.
+
+### Sign in with Apple on the consent page
+
+1. In Apple Developer, associate a web Services ID with Brainch’s primary App ID. Register domain `gkawenldwpjgkhdwlvir.supabase.co` and return URL `https://gkawenldwpjgkhdwlvir.supabase.co/auth/v1/callback`.
+2. In Supabase Authentication → Providers → Apple, put the Services ID first in Client IDs and retain the native bundle IDs. Set the Apple OAuth client secret using the [Supabase guide](https://supabase.com/docs/guides/auth/social-sign-in/auth-apple). Rotate it every six months. Keep secrets and signing keys out of the repository.
+3. Set `appleWebSignIn` to `true` in `web/config.js` and publish the page. Start a fresh connection from ChatGPT. Check that Apple returns to the original request and that the signed-in account matches the native app before granting access.
 
 ## 3. Add the connector
 

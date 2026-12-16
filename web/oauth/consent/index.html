@@ -20,6 +20,8 @@
     .row { display: flex; gap: 10px; margin-top: 20px; }
     button { flex: 1; font: inherit; font-weight: 600; padding: 11px 14px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    #apple { width: 100%; background: #000; color: #fff; border: none; margin-bottom: 14px; }
+    @media (prefers-color-scheme: dark) { #apple { background: #fff; color: #000; } }
     button:disabled { opacity: .5; cursor: default; }
     input { width: 100%; font: inherit; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--fg); margin-top: 12px; }
     .err { color: #c0392b; font-size: 14px; margin-top: 12px; }
@@ -33,12 +35,13 @@
 
   <section id="signin" class="hidden">
     <h1>Sign in to Brainch</h1>
-    <p class="muted">An app wants to connect to your memories. Sign in first. We'll email you a link.</p>
+    <p class="muted">Use the same account you use in the Brainch app.</p>
+    <button id="apple" class="hidden" type="button">Sign in with Apple</button>
     <form id="signin-form">
       <input id="email" type="email" autocomplete="email" placeholder="you@example.com" required>
       <div class="row"><button class="primary" type="submit">Email me a sign-in link</button></div>
     </form>
-    <p id="sent" class="muted hidden">Check your email and open the link <strong>in this browser</strong>. You'll come right back here.</p>
+    <p id="sent" role="status" class="muted hidden">Check your email and open the link <strong>in this browser</strong>. You'll come right back here.</p>
   </section>
 
   <section id="consent" class="hidden">
@@ -57,10 +60,10 @@
   </section>
 
   <section id="message" class="hidden"><h1 id="msg-title"></h1><p class="muted" id="msg-body"></p></section>
-  <p id="error" class="err hidden"></p>
+  <p id="error" role="alert" class="err hidden"></p>
 </main>
 
-<script src="../../config.js"></script>
+<script src="../../config.js?v=apple1"></script>
 <script type="module">
   import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
@@ -78,16 +81,21 @@
 
   const params = new URLSearchParams(location.search);
   const authorizationId = params.get("authorization_id");
-  // the URL to come back to after the email link: keep only authorization_id
+  // Keep only the original connector request across either sign-in flow.
   const returnUrl = `${location.origin}${location.pathname}?authorization_id=${encodeURIComponent(authorizationId ?? "")}`;
 
   async function start() {
     if (!authorizationId) {
       return message("Nothing to approve", "Open this page from the app that is asking to connect, like Claude or ChatGPT.");
     }
-    // a returning email link carries ?code=…; supabase-js exchanges it, then we clean the URL
+    // Supabase exchanges the PKCE code during initialization.
+    const callbackError = params.has("error") || new URLSearchParams(location.hash.slice(1)).has("error");
     const { data: { session } } = await supabase.auth.getSession();
-    if (params.has("code")) history.replaceState(null, "", returnUrl);
+    if (params.has("code") || callbackError) history.replaceState(null, "", returnUrl);
+    if (callbackError || (params.has("code") && !session)) {
+      show("signin");
+      return fail("Sign-in didn’t finish. Try again in this browser.");
+    }
     if (!session) return show("signin");
 
     const { data, error } = await supabase.auth.oauth.getAuthorizationDetails(authorizationId);
@@ -102,16 +110,42 @@
     show("consent");
   }
 
-  $("signin-form").addEventListener("submit", async (e) => {
+  $("apple").classList.toggle("hidden", window.BRAINCH_CONFIG.appleWebSignIn !== true);
+
+  async function signIn(useApple) {
+    const submit = $("signin-form").querySelector("button");
+    if (submit.disabled) return;
+    $("sent").classList.add("hidden");
+    $("error").classList.add("hidden");
+    $("apple").disabled = submit.disabled = true;
+    try {
+      if (useApple) {
+        const { error } = await supabase.auth.signInWithOAuth({
+          provider: "apple", options: { redirectTo: returnUrl },
+        });
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.auth.signInWithOtp({
+          email: $("email").value.trim(),
+          options: { emailRedirectTo: returnUrl },
+        });
+        if (error) throw error;
+        $("sent").classList.remove("hidden");
+      }
+    } catch (error) {
+      if (!useApple && (error.status === 429 || error.code === "over_email_send_rate_limit")) {
+        return fail("Too many sign-in requests. Use your latest email link or try again later.");
+      }
+      fail(error.message || "Couldn’t start sign-in. Try again.");
+    } finally {
+      $("apple").disabled = submit.disabled = false;
+    }
+  }
+
+  $("apple").addEventListener("click", () => signIn(true));
+  $("signin-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    const btn = e.submitter; btn.disabled = true;
-    const { error } = await supabase.auth.signInWithOtp({
-      email: $("email").value.trim(),
-      options: { emailRedirectTo: returnUrl },
-    });
-    btn.disabled = false;
-    if (error) return fail(error.message);
-    $("sent").classList.remove("hidden");
+    signIn(false);
   });
 
   async function decide(approve) {
